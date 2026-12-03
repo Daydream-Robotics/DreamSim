@@ -43,8 +43,10 @@ ROBOT_CORE = (
     REPO_ROOT / "native" / "robotcore_mpc" / "third_party" / "robotcore"
 )
 CONSTANTS_HEADER = ROBOT_CORE / "shared" / "include" / "config" / "constants.h"
-# Same file as drivetrain_config.TUNING_OVERRIDES_FILE, which runs read.
+# Same files as drivetrain_config.TUNING_OVERRIDES_FILE and
+# TUNING_OBJECTIVE_FILE.
 OVERRIDES_FILE = REPO_ROOT / "tuning_overrides.json"
+OBJECTIVE_FILE = REPO_ROOT / "tuning_objective.json"
 
 
 def _add_motion_path():
@@ -62,6 +64,14 @@ def _motion_modules():
     import tunable_constants
 
     return importlib.reload(tunable_constants), importlib.reload(mpc_bridge)
+
+
+def _metrics_module():
+    """trial_metrics from scripts/Motion, freshly reloaded."""
+    _add_motion_path()
+    import trial_metrics
+
+    return importlib.reload(trial_metrics)
 
 
 def _controller():
@@ -147,6 +157,13 @@ class TuningExtension(omni.ext.IExt):
                             )
                     with ui.CollapsableFrame("Trial", height=0):
                         self._build_trial()
+                    with ui.CollapsableFrame(
+                        "Objective", height=0, collapsed=True
+                    ):
+                        # Rebuilt on Reset.
+                        self._objective_frame = ui.Frame(
+                            height=0, build_fn=self._build_objective
+                        )
                     with ui.HStack(height=24, spacing=6):
                         ui.Label("constants.h", style={"font_size": 16})
                         ui.Button(
@@ -252,12 +269,131 @@ class TuningExtension(omni.ext.IExt):
             )
             controller.cancel_autonomous("stopped from the tuning window")
 
+    def _build_objective(self):
+        """Which metrics count toward a trial's score, and how much. Saved
+        on every change.
+        """
+        metrics = _metrics_module()
+        self._objective = metrics.load_objective(OBJECTIVE_FILE)
+        objective = self._objective
+        proxy = weakref.proxy(self)
+
+        def save(*_):
+            proxy._save_objective()
+
+        with ui.VStack(spacing=3, height=0):
+            ui.Label(
+                "Score = sum of weight x value / scale for each ticked "
+                "metric, plus penalties. Lower is better. scale is the "
+                "value worth one point (e.g. 1 in of RMS error).",
+                word_wrap=True, style={"color": MUTED},
+            )
+            with ui.HStack(height=18, spacing=8):
+                ui.Spacer(width=18)
+                ui.Label("Metric", width=170, style={"color": MUTED})
+                ui.Label("Weight", width=70, style={"color": MUTED})
+                ui.Label("Scale", width=70, style={"color": MUTED})
+                ui.Label("Unit", style={"color": MUTED})
+            for metric in metrics.METRICS:
+                term = objective["terms"][metric.key]
+                with ui.HStack(height=20, spacing=8):
+                    self._bound_check(term, "enabled", save)
+                    ui.Label(
+                        metric.label, width=170,
+                        tooltip=metric.description,
+                    )
+                    self._bound_float(term, "weight", save, width=70)
+                    self._bound_float(term, "scale", save, width=70)
+                    ui.Label(metric.unit, style={"color": MUTED})
+            ui.Spacer(height=4)
+            self._objective_row(
+                "Unfinished penalty", objective, "unfinished_penalty", save,
+                "Added x (2 - progress) when a trial doesn't finish",
+            )
+            self._objective_row(
+                "Infeasible penalty", objective, "infeasible_penalty", save,
+                "Added when a constraint below is broken",
+            )
+            with ui.HStack(height=20, spacing=8):
+                self._bound_check(objective, "must_finish", save)
+                ui.Label(
+                    "Must finish (else infeasible)",
+                    tooltip="Timeouts, tipping and errors break this",
+                )
+            self._objective_row(
+                "Max worst off path (in)", objective, "max_worst_off_path",
+                save, "Infeasible beyond this; 0 = no limit",
+            )
+            ui.Button(
+                "Reset to defaults", width=140, height=22,
+                clicked_fn=self._reset_objective,
+            )
+
+    def _objective_row(self, label, target, key, on_change, tooltip):
+        with ui.HStack(height=20, spacing=8):
+            ui.Spacer(width=18)
+            ui.Label(label, width=170, tooltip=tooltip)
+            self._bound_float(target, key, on_change, width=70)
+
+    def _bound_check(self, target, key, on_change):
+        """A checkbox editing target[key] in place."""
+        model = ui.SimpleBoolModel(bool(target[key]))
+
+        def changed(m):
+            target[key] = m.as_bool
+            on_change()
+
+        model.add_value_changed_fn(changed)
+        ui.CheckBox(model=model, width=18)
+
+    def _bound_float(self, target, key, on_change, width):
+        """A float field editing target[key] in place."""
+        model = ui.SimpleFloatModel(float(target[key]))
+
+        def changed(m):
+            target[key] = m.as_float
+            on_change()
+
+        model.add_value_changed_fn(changed)
+        ui.FloatField(model=model, width=width, precision=3)
+
+    def _save_objective(self):
+        try:
+            _metrics_module().save_objective(OBJECTIVE_FILE, self._objective)
+        except OSError as error:
+            carb.log_error(f"Couldn't save the objective: {error}")
+
+    def _reset_objective(self):
+        metrics = _metrics_module()
+        metrics.save_objective(OBJECTIVE_FILE, metrics.default_objective())
+        self._objective_frame.rebuild()
+
     def _trial_done(self, result):
         self._trial_running = False
         self._last_trial = result
         lines = [result.summary()]
         for path in result.results:
             lines.append("  " + path.summary())
+        if not hasattr(result, "path_count") or not all(
+            hasattr(path, "metrics") for path in result.results
+        ):
+            lines.append(
+                "No metrics: the drive controller is older than the tuning "
+                "window. Re-run drive_controller.py in the Script Editor."
+            )
+            self._show_trial("\n".join(lines), ERROR)
+            return
+        try:
+            metrics = _metrics_module()
+            values, outcome = metrics.compute(
+                result.results, result.path_count, result.finished
+            )
+            result_score = metrics.score(
+                values, outcome, metrics.load_objective(OBJECTIVE_FILE)
+            )
+            lines += metrics.describe(values, outcome, result_score)
+        except Exception as error:  # noqa: BLE001 - shown in the window
+            lines.append(f"Couldn't score the trial: {error}")
         try:
             defaults = _motion_modules()[1].default_params()
             changed = [

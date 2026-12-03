@@ -81,6 +81,7 @@ import drivetrain_model as model  # noqa: E402
 import mpc_bridge  # noqa: E402
 import mpc_constraints  # noqa: E402
 import path_display  # noqa: E402
+import trial_metrics  # noqa: E402
 import tunable_constants  # noqa: E402
 
 # Reload so edits to these files or robot-core apply without a restart.
@@ -90,6 +91,7 @@ config = importlib.reload(config)
 mpc_bridge = importlib.reload(mpc_bridge)
 mpc_constraints = importlib.reload(mpc_constraints)
 tunable_constants = importlib.reload(tunable_constants)
+trial_metrics = importlib.reload(trial_metrics)
 model = importlib.reload(model)
 autonomous = importlib.reload(autonomous)
 path_display = importlib.reload(path_display)
@@ -388,7 +390,8 @@ class DriveController:
             # are set before any wrench is computed this step.
             if i == 0 and self.autonomous is not None:
                 self.step_autonomous(
-                    positions[0], rotation, forward_speed, yaw_rate
+                    positions[0], rotation, forward_speed, sideways_speed,
+                    yaw_rate,
                 )
 
             # TODO(real robot): the wheel forces are summed about the body
@@ -487,6 +490,7 @@ class DriveController:
         result = autonomous.TrialResult(
             status or run.outcome or "cancelled", run.path_file,
             params=run.params, results=run.results, reason=reason,
+            path_count=run.path_count,
         )
         self.output(result.summary())
         self.deliver_trial(callback, result)
@@ -575,7 +579,8 @@ class DriveController:
                 "same voltages."
             )
 
-    def step_autonomous(self, position, rotation, forward_speed, yaw_rate):
+    def step_autonomous(self, position, rotation, forward_speed,
+                        sideways_speed, yaw_rate):
         """Run one physics step of autonomous from the first robot's state."""
         yaw = math.atan2(rotation[1][0], rotation[0][0])
         omega_left, omega_right = model.wheel_speeds(forward_speed, yaw_rate)
@@ -585,6 +590,7 @@ class DriveController:
             model.heading_from_yaw(yaw),
             omega_left,
             omega_right,
+            sideways_speed=sideways_speed / config.INCH,
         )
         self.set_voltages(v_left, v_right, brake=brake)
         if config.SHOW_CLOSEST_POINT:

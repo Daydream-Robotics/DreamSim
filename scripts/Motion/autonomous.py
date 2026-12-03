@@ -13,6 +13,7 @@ pi/2 along +x (clockwise).
 import drivetrain_config as config
 import mpc_bridge
 import mpc_constraints
+import trial_metrics
 import tunable_constants
 
 
@@ -26,6 +27,7 @@ class PathResult:
         self.final_off_path = 0.0
         self.failed_solves = 0
         self.finished = False
+        self.metrics = trial_metrics.PathMetrics()
 
     @property
     def time(self):
@@ -52,20 +54,33 @@ class TrialResult:
     status is FINISHED, TIMED_OUT or BRIDGE_ERROR from the run, or
     "tipped", "cancelled" or "error" when it was stopped from outside;
     reason says why for the last three. params are the bridge values it ran
-    with (robot-core's plus overrides), results its PathResults.
+    with (robot-core's plus overrides), results its PathResults, path_count
+    the number of paths in the file.
     """
 
     def __init__(self, status, path_file, params=None, results=(),
-                 reason=""):
+                 reason="", path_count=1):
         self.status = status
         self.reason = reason
         self.path_file = path_file
         self.params = dict(params or {})
         self.results = list(results)
+        self.path_count = path_count
 
     @property
     def finished(self):
         return self.status == FINISHED
+
+    def metrics(self):
+        """(values by trial_metrics.METRIC_KEYS, outcome dict)."""
+        return trial_metrics.compute(
+            self.results, self.path_count, self.finished
+        )
+
+    def score(self, objective):
+        """trial_metrics.Score of this trial under objective."""
+        values, outcome = self.metrics()
+        return trial_metrics.score(values, outcome, objective)
 
     @property
     def time(self):
@@ -113,9 +128,12 @@ class Autonomous:
             self.log(f"MPC tuning (sim only): {changes}")
         self.constraint_log = mpc_constraints.open_log(self.bridge)
         self.params = self.bridge.params
+        # Kept so results can be built after the bridge is closed.
+        self.path_count = self.bridge.path_count
         self.results = []
         self.done = False
         self.outcome = None
+        self._last_heading_error = 0.0
         self._step = 0
         # (physics step to apply at, v_left, v_right, brake)
         self._pending = []
@@ -131,10 +149,12 @@ class Autonomous:
             self.constraint_log.close()
         self.bridge.close()
 
-    def physics_step(self, x, y, heading, omega_left, omega_right):
+    def physics_step(self, x, y, heading, omega_left, omega_right,
+                     sideways_speed=None):
         """Advance one physics step from the robot's current state.
 
-        Returns (v_left, v_right, brake) to apply this step.
+        sideways_speed (in/s, robot frame) is only recorded for the trial
+        metrics. Returns (v_left, v_right, brake) to apply this step.
         """
         if not self.done and self._step % config.STEPS_PER_CONTROL_PERIOD == 0:
             self._control(x, y, heading, omega_left, omega_right)
@@ -143,10 +163,14 @@ class Autonomous:
             self._applied = self._pending.pop(0)[1:]
 
         if not self.done:
-            self.results[-1].steps += 1
+            result = self.results[-1]
+            result.steps += 1
+            if sideways_speed is not None:
+                result.metrics.physics_step(sideways_speed)
             limit = self.timeout * config.PHYSICS_STEPS_PER_SECOND
-            if self.results[-1].steps > limit:
-                self._log_result(self.results[-1])
+            if result.steps > limit:
+                self._end_metrics(result)
+                self._log_result(result)
                 self.log("Autonomous stopped: path timed out.")
                 self.done = True
                 self.outcome = TIMED_OUT
@@ -159,6 +183,23 @@ class Autonomous:
         self.results.append(PathResult(index))
         if self.constraint_log is not None:
             self.constraint_log.start_path()
+
+    def _heading_error(self, heading):
+        """(heading error deg, progress 0-1) at the matched path point."""
+        tracking = self.bridge.tracking()
+        if tracking is None:
+            return 0.0, 0.0
+        path_heading, _, progress, reversed_path = tracking
+        error = trial_metrics.heading_error(
+            heading, path_heading, reversed_path
+        )
+        return error, progress
+
+    def _end_metrics(self, result, progress=None):
+        """Record where a path ended, from the last control step."""
+        result.metrics.finish(
+            result.final_off_path, self._last_heading_error, progress
+        )
 
     def _log_result(self, result):
         self.log(result.summary())
@@ -180,9 +221,11 @@ class Autonomous:
             result = self.results[-1]
             result.worst_off_path = max(result.worst_off_path, off_path)
             result.final_off_path = off_path
+            self._last_heading_error, progress = self._heading_error(heading)
 
             if status == mpc_bridge.FINISHED:
                 result.finished = True
+                self._end_metrics(result, progress=1.0)
                 self._log_result(result)
                 self._send(0.0, 0.0, brake=True)
                 if result.index + 1 < self.bridge.path_count:
@@ -194,12 +237,17 @@ class Autonomous:
                 return
 
             if status == mpc_bridge.ERROR:
+                self._end_metrics(result)
                 self.log("Autonomous stopped: MPC bridge error.")
                 self.done = True
                 self.outcome = BRIDGE_ERROR
                 self._send(0.0, 0.0, brake=True)
                 return
 
+            result.metrics.control_step(
+                off_path, self._last_heading_error, v_left, v_right,
+                progress, self.params["v_max"],
+            )
             if status == mpc_bridge.SOLVE_FAILED:
                 result.failed_solves += 1
             elif self.constraint_log is not None:

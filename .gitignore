@@ -444,3 +444,6 @@ mpc_constraint_rows_latest.csv
 
 # Tuning window overrides of constants.h (plugin/tuning)
 tuning_overrides.json
+
+# Tuning window objective (plugin/tuning)
+tuning_objective.json

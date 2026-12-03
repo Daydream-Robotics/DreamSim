@@ -351,6 +351,25 @@ BRIDGE_API int mpc_bridge_closest_point(const Bridge* bridge, double* x, double*
     return 0;
 }
 
+// The path at the point the follower last matched the robot to, for scoring runs: the path's
+// heading there (rad, Pose convention), its signed curvature (1/in), how far along the path that
+// point is (0 to 1), and whether the path is driven in reverse (then the robot faces the path
+// heading + pi). Returns 0, or -1 with no path.
+BRIDGE_API int mpc_bridge_tracking(const Bridge* bridge, double* heading, double* curvature,
+                                   double* progress, int* reversed) {
+    if (!bridge->path || bridge->path->getSamples().empty()) {
+        return BRIDGE_ERROR;
+    }
+    const std::vector<Sample>& samples = bridge->path->getSamples();
+    const Sample& closest = samples[std::min(bridge->currentSampleIdx, samples.size() - 1)];
+    const double length = bridge->path->getTotalLength();
+    *heading = closest.heading;
+    *curvature = closest.curvature;
+    *progress = length > 0.0 ? std::clamp(closest.s / length, 0.0, 1.0) : 1.0;
+    *reversed = bridge->flag == PathFlag::REVERSE ? 1 : 0;
+    return 0;
+}
+
 // Replaces the bridge's settings with values (PARAM_COUNT of them, ParamIndex order), building a
 // fresh MPC. Call before mpc_bridge_set_path. Returns 0, or -1 for a wrong count.
 BRIDGE_API int mpc_bridge_set_params(Bridge* bridge, const double* values, int count) {

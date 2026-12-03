@@ -54,6 +54,18 @@ which the optimizer will use too. `on_done` gets an
 `autonomous.TrialResult`, always on a later app update, never inside a
 physics step.
 
+## Metrics and objective
+
+Every trial records the metrics in `scripts/Motion/trial_metrics.py`: RMS,
+worst and end distance off the path, end and RMS heading error, time,
+voltage change and reversals, saturation, sideways slip and failed solves,
+plus progress along the path. The **Objective** section chooses which count
+toward the trial's score and how much (weight and scale per metric),
+penalties for not finishing, and constraints (must finish, a worst-error
+limit) that mark a trial infeasible. It's saved to `tuning_objective.json`
+(gitignored). The score only rates a run; it never changes the MPC. The
+offline test (`test_mpc_bridge.py`) prints the same metrics and score.
+
 ## Layout
 
 ```

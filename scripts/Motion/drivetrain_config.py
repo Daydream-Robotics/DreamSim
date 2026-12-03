@@ -329,6 +329,10 @@ MPC_TUNING = {}
 # {"MPC_Q_U": {"value": 0.5, "enabled": true}}. Read at the start of every
 # autonomous run. Gitignored.
 TUNING_OVERRIDES_FILE = REPO_ROOT / "tuning_overrides.json"
+# The tuning objective: which trial metrics count and how much (see
+# trial_metrics.py). Edited in the tuning window; defaults if missing.
+# Gitignored.
+TUNING_OBJECTIVE_FILE = REPO_ROOT / "tuning_objective.json"
 
 # Debug: log which MPC constraints each solve presses against, one CSV line
 # per control step: the first move's limits per side (V+/V- voltage,

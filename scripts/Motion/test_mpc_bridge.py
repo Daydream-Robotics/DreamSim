@@ -21,11 +21,12 @@ from pathlib import Path
 import autonomous
 import drivetrain_config as config
 import drivetrain_model as model
+import trial_metrics
 import tunable_constants
 
 
 def run(path_file, overrides):
-    """Drive every path in path_file. Returns the list of PathResults."""
+    """Drive every path in path_file. Returns an autonomous.TrialResult."""
     run = autonomous.Autonomous(
         path_file, log=lambda line: print("  " + line), overrides=overrides
     )
@@ -46,6 +47,7 @@ def run(path_file, overrides):
         applied = run.physics_step(
             pos_x / config.INCH, pos_y / config.INCH,
             model.heading_from_yaw(yaw), omega_left, omega_right,
+            sideways_speed=sideways / config.INCH,
         )
 
         force_x, force_y, torque = model.drive_wrench(
@@ -62,7 +64,10 @@ def run(path_file, overrides):
         yaw += yaw_rate * dt
 
     run.close()
-    return run.results
+    return autonomous.TrialResult(
+        run.outcome, path_file, params=run.params, results=run.results,
+        path_count=run.path_count,
+    )
 
 
 def main():
@@ -87,7 +92,8 @@ def main():
     )
     for path_file in files:
         print(f"{path_file.name}:")
-        results = run(path_file, overrides)
+        trial = run(path_file, overrides)
+        results = trial.results
         finished = sum(result.finished for result in results)
         failed = sum(result.failed_solves for result in results)
         worst = max(result.worst_off_path for result in results)
@@ -95,6 +101,11 @@ def main():
             f"  {finished}/{len(results)} paths finished, worst {worst:.2f} "
             f"in off the path, {failed} failed solves"
         )
+        objective = trial_metrics.load_objective(config.TUNING_OBJECTIVE_FILE)
+        values, outcome = trial.metrics()
+        result_score = trial_metrics.score(values, outcome, objective)
+        for line in trial_metrics.describe(values, outcome, result_score):
+            print("  " + line)
 
 
 if __name__ == "__main__":
