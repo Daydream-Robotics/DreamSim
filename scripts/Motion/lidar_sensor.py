@@ -65,6 +65,21 @@ def sample_bearing(index, samples_per_sweep):
     return TWO_PI * index / samples_per_sweep
 
 
+def blocked(mount, bearing, epsilon=1e-9):
+    """True if a bearing (rad, sensor frame) is in one of the mount's blocked
+    ranges, each (start, end) running clockwise from start to end, edges
+    included.
+    """
+    for start, end in mount.get("blocked", ()):
+        width = (end - start) % TWO_PI
+        if (bearing - start) % TWO_PI <= width + epsilon:
+            return True
+        # the start edge seen from just below, e.g. bearing -pi vs start pi
+        if (bearing - start) % TWO_PI >= TWO_PI - epsilon:
+            return True
+    return False
+
+
 def body_direction(mount, bearing):
     """Unit ray direction (forward, left) in the robot body frame Isaac Sim
     uses, for a bearing in the sensor frame (rad, clockwise positive).
@@ -87,9 +102,17 @@ class SweepAssembler:
     """Turns per-step ring measurements into C1-style sweeps for one sensor."""
 
     def __init__(self, sensor_id, samples_per_sweep, period, phase=0.0,
-                 noise_in=0.0, dropout=0.0, quality=47, rng=None):
+                 noise_in=0.0, dropout=0.0, quality=47, rng=None,
+                 mount=None):
         self.sensor_id = sensor_id
         self.samples = samples_per_sweep
+        # ring samples that look across the robot (mount["blocked"]) never
+        # return
+        self.masked = [
+            mount is not None
+            and blocked(mount, wrap_angle(sample_bearing(k, samples_per_sweep)))
+            for k in range(samples_per_sweep)
+        ]
         self.period = period
         self.phase = phase
         self.noise_in = noise_in
@@ -146,7 +169,7 @@ class SweepAssembler:
                     self._extras = []
                     self._t_start_us = sync_us
                 self._revolution = revolution
-            if self._building is None:
+            if self._building is None or self.masked[k]:
                 continue
 
             depth = float(depths[k])
@@ -188,9 +211,14 @@ class SimLidars:
     The prims go in the stage's session layer under <robot>/DreamSimLidar,
     so saving the scene doesn't keep them. Create while the timeline is
     stopped, call update() every physics step, and close() when done.
+
+    Robots are see-through: a ray that hits any prim in robot_paths (or
+    under one) is cast again with a PhysX scene query and takes the first
+    hit past the robots. That covers this robot's own body and every other
+    robot, e.g. robots run in parallel on one field.
     """
 
-    def __init__(self, robot_prim):
+    def __init__(self, robot_prim, robot_paths=None):
         from isaacsim.sensors.experimental.physics import (
             Raycast,
             RaycastSensor,
@@ -199,6 +227,15 @@ class SimLidars:
 
         self.stage = robot_prim.GetStage()
         self.root = robot_prim.GetPath().AppendChild(ROOT_NAME)
+        # prim paths the rays pass through: every robot, this one included
+        self.robot_paths = tuple(
+            str(path) for path in (robot_paths or [robot_prim.GetPath()])
+        )
+        if str(robot_prim.GetPath()) not in self.robot_paths:
+            self.robot_paths += (str(robot_prim.GetPath()),)
+        # "<robot>/" for each, so one startswith checks a robot and its
+        # descendants
+        self._robot_prefixes = tuple(path + "/" for path in self.robot_paths)
         seed = config.LIDAR_SEED
         self.sensors = []
 
@@ -221,10 +258,6 @@ class SimLidars:
             mount_root.AddScaleOp().Set(
                 Gf.Vec3f(1.0 / scale[0], 1.0 / scale[1], 1.0 / scale[2])
             )
-            # TODO(real robot): rays start at the sensor. The placeholder
-            # robot is below the scan plane, so nothing of it is hit; a full
-            # robot model will be, so start rays where they leave its body
-            # (or filter its own hits) then.
             for i, mount in enumerate(config.LIDAR_MOUNTS):
                 forward, left = body_position(mount)
                 height = mount["height_in"] * config.INCH - origin_height
@@ -240,6 +273,8 @@ class SimLidars:
                     ray_origins=[[0.0, 0.0, 0.0]] * n,
                     ray_directions=directions,
                     output_frame="WORLD",
+                    # to find the rays that hit a robot
+                    report_hit_prim_paths=True,
                 )
                 rng = random.Random(None if seed is None else seed + i)
                 phases = config.LIDAR_PHASES
@@ -250,10 +285,39 @@ class SimLidars:
                     dropout=config.LIDAR_DROPOUT,
                     quality=config.LIDAR_QUALITY,
                     rng=rng,
+                    mount=mount,
                 )
                 self.sensors.append(_SimSensor(
                     mount, RaycastSensor(raycast), assembler
                 ))
+
+    def is_robot(self, path):
+        """True if path is one of the robots or a prim under one."""
+        return bool(path) and (path + "/").startswith(self._robot_prefixes)
+
+    def _cast_past_robots(self, origin, direction):
+        """Distance (m) to the first non-robot surface along a ray, or inf.
+        A PhysX scene query that reports every hit along the ray.
+        """
+        import carb
+        from omni.physx import get_physx_scene_query_interface
+
+        nearest = [math.inf]
+
+        def report(hit):
+            if (hit.distance >= config.LIDAR_MIN_RANGE
+                    and hit.distance < nearest[0]
+                    and not self.is_robot(hit.collision)
+                    and not self.is_robot(hit.rigid_body)):
+                nearest[0] = hit.distance
+            return True
+
+        get_physx_scene_query_interface().raycast_all(
+            carb.Float3(*(float(v) for v in origin)),
+            carb.Float3(*(float(v) for v in direction)),
+            config.LIDAR_MAX_RANGE, report,
+        )
+        return nearest[0]
 
     def reset(self):
         """Drop every sweep in progress, e.g. after the robot is moved."""
@@ -283,11 +347,22 @@ class SimLidars:
             # reading.depths can't be used: in Isaac Sim 6.1.0-rc every
             # element repeats ray 0's depth. Measure from the world origins
             # and hit positions instead; a ray with no surface normal missed.
-            origins = np.asarray(reading.ray_origins_world).reshape(-1, 3)
-            hits = np.asarray(reading.hit_positions).reshape(-1, 3)
-            normals = np.asarray(reading.hit_normals).reshape(-1, 3)
+            origins = np.array(reading.ray_origins_world).reshape(-1, 3)
+            hits = np.array(reading.hit_positions).reshape(-1, 3)
+            normals = np.array(reading.hit_normals).reshape(-1, 3)
             depths = np.linalg.norm(hits - origins, axis=1)
             depths[np.linalg.norm(normals, axis=1) < 1e-6] = np.inf
+            # cast the rays that hit a robot again, past the robots
+            paths = reading.hit_prim_paths
+            masked = sensor.assembler.masked
+            for k, path in enumerate(paths):
+                if (masked[k] or not math.isfinite(depths[k])
+                        or not self.is_robot(path)):
+                    continue
+                direction = (hits[k] - origins[k]) / depths[k]
+                depths[k] = self._cast_past_robots(origins[k], direction)
+                if math.isfinite(depths[k]):
+                    hits[k] = origins[k] + direction * depths[k]
             for scan in sensor.assembler.add_step(
                 sensor.last_time, t, depths, config.LIDAR_MAX_RANGE,
                 extras=hits,

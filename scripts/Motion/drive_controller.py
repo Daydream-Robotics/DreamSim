@@ -265,7 +265,11 @@ class DriveController:
         if config.LIDAR_ENABLED:
             # A LiDAR problem shouldn't stop the robot from driving.
             try:
-                self.lidar = lidar_sensor.SimLidars(self.prims[0])
+                # every robot is see-through to the LiDARs
+                self.lidar = lidar_sensor.SimLidars(
+                    self.prims[0],
+                    robot_paths=[prim.GetPath() for prim in self.prims],
+                )
                 print(
                     f"LiDAR: {len(self.lidar.sensors)} sensors on "
                     f"{self.prims[0].GetPath()}"

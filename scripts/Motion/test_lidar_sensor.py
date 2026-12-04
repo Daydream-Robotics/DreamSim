@@ -6,7 +6,8 @@ turns, and feeds it to SweepAssembler. Then rebuilds every point the way
 robot-core does (LidarTransform: mount offset plus the ray at psi + bearing,
 clockwise from forward), places it with the true pose at the point's stamp,
 and checks it lands on a wall. Also checks the sweep rate, point counts,
-stamps, and that a wall on the robot's left reads bearing -90 deg.
+stamps, that a wall on the robot's left reads bearing -90 deg (+90 on
+the right), and that the bearings looking across the robot are dropped.
 
 usage (from the repo root): python scripts/Motion/test_lidar_sensor.py
 """
@@ -89,7 +90,7 @@ def run(duration, noise_in, check_left=False):
         assembler = lidar.SweepAssembler(
             mount["sensor_id"], n, config.LIDAR_SWEEP_PERIOD,
             phase=config.LIDAR_PHASES[i % len(config.LIDAR_PHASES)],
-            noise_in=noise_in, rng=random.Random(i),
+            noise_in=noise_in, rng=random.Random(i), mount=mount,
         )
         static = check_left
         scans = []
@@ -111,6 +112,13 @@ def run(duration, noise_in, check_left=False):
               f"{max(len(s.points) for s in scans)} points per sweep")
         if len(scans) < expected - 2:
             failures.append(f"{label}: only {len(scans)} sweeps")
+        # the quarter looking across the robot never returns
+        open_samples = n - sum(assembler.masked)
+        if any(lidar.blocked(mount, p.bearing_rad)
+               for s in scans for p in s.points):
+            failures.append(f"{label}: a point in a blocked bearing range")
+        if noise_in == 0.0 and any(len(s.points) != open_samples for s in scans):
+            failures.append(f"{label}: sweeps should have {open_samples} points")
 
         worst = 0.0
         for scan in scans:
@@ -140,15 +148,21 @@ def run(duration, noise_in, check_left=False):
 
         if check_left:
             # robot at the origin facing +y: its left is -x, so bearing -90
-            # deg hits the wall at x = -FIELD_HALF
-            left = min(scans[-1].points,
-                       key=lambda p: abs(p.bearing_rad + math.pi / 2))
-            expected = mount["x_in"] + FIELD_HALF
-            print(f"  {label}: bearing {math.degrees(left.bearing_rad):.2f} "
-                  f"deg reads {left.range_in:.2f} in (wall on the left at "
+            # deg hits the wall at x = -FIELD_HALF. A sensor whose left looks
+            # across the robot (blocked) checks its right instead: +90 deg,
+            # the wall at x = +FIELD_HALF.
+            if lidar.blocked(mount, -math.pi / 2):
+                side, target, expected = "right", math.pi / 2, FIELD_HALF - mount["x_in"]
+            else:
+                side, target, expected = "left", -math.pi / 2, mount["x_in"] + FIELD_HALF
+            point = min(scans[-1].points,
+                        key=lambda p: abs(p.bearing_rad - target))
+            print(f"  {label}: bearing {math.degrees(point.bearing_rad):.2f} "
+                  f"deg reads {point.range_in:.2f} in (wall on the {side} at "
                   f"{expected:.2f} in)")
-            if abs(left.range_in - expected) > 0.5:
-                failures.append(f"{label}: left wall reads {left.range_in}")
+            if (abs(point.bearing_rad - target) > 0.02
+                    or abs(point.range_in - expected) > 0.5):
+                failures.append(f"{label}: {side} wall reads {point.range_in}")
     return failures
 
 
