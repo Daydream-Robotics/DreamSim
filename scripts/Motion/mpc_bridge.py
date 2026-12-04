@@ -56,22 +56,23 @@ PARAM_NAMES = (
 )
 
 
-def _shadow_copy():
+def _shadow_copy(library_path=LIBRARY_PATH):
     """Copy the built library to a temp file and return the copy's path.
 
     A loaded DLL can't be overwritten on Windows, and Isaac Sim keeps it
     loaded until it exits, so loading build/ directly would block rebuilds.
     Each build gets its own copy (named by its modification time), so
     rebuilding while Isaac Sim is open works and the next load picks it up.
+    lidar_bridge.py uses it for its own library.
     """
-    stamp = LIBRARY_PATH.stat().st_mtime_ns
-    folder = Path(tempfile.gettempdir()) / "dreamsim_mpc_bridge"
+    stamp = library_path.stat().st_mtime_ns
+    folder = Path(tempfile.gettempdir()) / f"dreamsim_{library_path.stem}"
     folder.mkdir(exist_ok=True)
-    copy = folder / f"{stamp}_{LIBRARY_NAME}"
+    copy = folder / f"{stamp}_{library_path.name}"
     if not copy.is_file():
-        shutil.copy2(LIBRARY_PATH, copy)
+        shutil.copy2(library_path, copy)
         # Clear out older copies; ones still loaded are locked, so skip them.
-        for old in folder.glob(f"*_{LIBRARY_NAME}"):
+        for old in folder.glob(f"*_{library_path.name}"):
             if old != copy:
                 try:
                     old.unlink()
