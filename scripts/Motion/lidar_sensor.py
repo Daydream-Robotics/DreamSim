@@ -280,8 +280,14 @@ class SimLidars:
                 continue
             if t == sensor.last_time:
                 continue
-            depths = np.asarray(reading.depths)
+            # reading.depths can't be used: in Isaac Sim 6.1.0-rc every
+            # element repeats ray 0's depth. Measure from the world origins
+            # and hit positions instead; a ray with no surface normal missed.
+            origins = np.asarray(reading.ray_origins_world).reshape(-1, 3)
             hits = np.asarray(reading.hit_positions).reshape(-1, 3)
+            normals = np.asarray(reading.hit_normals).reshape(-1, 3)
+            depths = np.linalg.norm(hits - origins, axis=1)
+            depths[np.linalg.norm(normals, axis=1) < 1e-6] = np.inf
             for scan in sensor.assembler.add_step(
                 sensor.last_time, t, depths, config.LIDAR_MAX_RANGE,
                 extras=hits,
