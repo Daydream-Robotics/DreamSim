@@ -382,17 +382,41 @@ LIDAR_SWEEP_PERIOD = _robot["LIDAR_SWEEP_US"] / 1e6  # s, 10 Hz on the C1
 # static map robot-core matches against is a slice at a height, so load it
 # at this height too.
 LIDAR_HEIGHT_OVERRIDE = 4.0
+# Sim-only mount positions, in place of robot-core's placeholder
+# LIDAR_<i>_X_IN / _Y_IN: sensor 0 on the front-right corner and sensor 1 on
+# the back-left corner of robot-core's footprint (LIDAR_FOOTPRINT_*), both
+# facing forward. blocked_deg is the quarter of each sweep that looks across
+# the robot (sensor frame, deg, clockwise from start to end); those samples
+# return nothing, like robot-core's blockedBearings mask. None of these keys
+# uses robot-core's values instead.
+LIDAR_CORNER_MOUNTS = (
+    {
+        "x_in": _robot["LIDAR_FOOTPRINT_RIGHT_IN"],
+        "y_in": _robot["LIDAR_FOOTPRINT_FRONT_IN"],
+        "blocked_deg": ((-180.0, -90.0),),  # behind and to the left
+    },
+    {
+        "x_in": -_robot["LIDAR_FOOTPRINT_LEFT_IN"],
+        "y_in": -_robot["LIDAR_FOOTPRINT_REAR_IN"],
+        "blocked_deg": ((0.0, 90.0),),  # ahead and to the right
+    },
+)
 # robot-core robot frame: x sideways (+ right at heading 0), y forward, yaw
-# clockwise-positive; height is the scan plane above the floor.
+# clockwise-positive; height is the scan plane above the floor. blocked:
+# (start, end) bearings in rad.
 LIDAR_MOUNTS = tuple(
     {
         "sensor_id": i,
-        "x_in": _robot[f"LIDAR_{i}_X_IN"],
-        "y_in": _robot[f"LIDAR_{i}_Y_IN"],
+        "x_in": LIDAR_CORNER_MOUNTS[i].get("x_in", _robot[f"LIDAR_{i}_X_IN"]),
+        "y_in": LIDAR_CORNER_MOUNTS[i].get("y_in", _robot[f"LIDAR_{i}_Y_IN"]),
         "psi_rad": _robot[f"LIDAR_{i}_PSI_RAD"],
         "height_in": (
             _robot[f"LIDAR_{i}_HEIGHT_IN"] if LIDAR_HEIGHT_OVERRIDE is None
             else LIDAR_HEIGHT_OVERRIDE
+        ),
+        "blocked": tuple(
+            (math.radians(start), math.radians(end))
+            for start, end in LIDAR_CORNER_MOUNTS[i].get("blocked_deg", ())
         ),
     }
     for i in range(LIDAR_NUM_SENSORS)
@@ -413,6 +437,18 @@ LIDAR_PHASES = (0.0, 0.37)
 LIDAR_QUALITY = 47
 # Noise seed, so runs repeat. None draws a new seed each run.
 LIDAR_SEED = 0
+
+# The field scene's rotation from robot-core's field frame (deg, anticlockwise
+# seen from above). The scene's red driver station is at +x, while robot-core
+# (and its static map) puts it at -x, so the scene is really turned 180 deg.
+# The field is 180-deg symmetric, so this stays 0 to match the MPC's straight
+# world-to-field mapping; set 180 (and switch the MPC over) when alliance
+# colours matter. field_frame.py converts between the two.
+FIELD_ROTATION_DEG = 0.0
+# Gaussian noise on the true pose given to robot-core's LiDAR pipeline in
+# place of the EKF's (std dev; in and deg).
+LIDAR_POSE_NOISE_XY = 0.1
+LIDAR_POSE_NOISE_HEADING = 0.2
 
 # Debug: draw each sensor's last full sweep on the field.
 SHOW_LIDAR = True
