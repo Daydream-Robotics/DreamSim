@@ -7,8 +7,22 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # compile_commands.json for VS Code IntelliSense
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# robot-core's portable MPC/ALS library (robotcore_mpc target)
+# robot-core's LiDAR mounts and robot-frame transform (LidarTransform) live in its driver library with the
+# Slamtec SDK, which is off under add_subdirectory by default. The sim's LiDAR bridge needs the transform.
+set(ROBOTCORE_BUILD_LIDAR_DRIVER ON CACHE BOOL "" FORCE)
+
+# robot-core's portable libraries: robotcore_mpc (MPC/ALS), robotcore_lidar (LiDAR pipeline, static and
+# local maps, needs yaml-cpp), robotcore_ekf (MockEkf), robotcore_lidar_driver (mounts, Slamtec SDK)
 add_subdirectory(robotcore_mpc/third_party/robotcore/jetson-nano robotcore)
+# MSVC only defines M_PI with _USE_MATH_DEFINES; robot-core sets it on robotcore_mpc only
+# TODO(robot-core): set it on these targets there and drop this
+if(MSVC)
+    foreach(_target robotcore_lidar robotcore_ekf robotcore_lidar_driver)
+        if(TARGET ${_target})
+            target_compile_definitions(${_target} PUBLIC _USE_MATH_DEFINES)
+        endif()
+    endforeach()
+endif()
 
 # dumps ALS path samples from a JerryIO file as CSV (used by scripts/draw_als_path.py)
 add_executable(als_dump tools/als_dump.cpp)
