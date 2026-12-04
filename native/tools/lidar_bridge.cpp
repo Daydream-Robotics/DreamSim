@@ -1,5 +1,5 @@
 // Runs robot-core's LiDAR localization for DreamSim, called from Python through ctypes
-// (scripts/Motion/lidar_bridge.py).
+// (scripts/Perception/Lidar/lidar_bridge.py).
 //
 // Everything after the sensor is robot-core's: LidarTransform (mount, blocked bearings, footprint
 // self-filter), LidarPipeline (deskew, merge, downsample, ICP, gates, covariance, re-localization),
@@ -7,8 +7,8 @@
 // robot-core's MockEkf, driven by the pose the sim gives it each physics step, the way the Nano will
 // wire it once the real EKF is in (jetson-nano/src/main.cpp).
 //
-// The sim side makes the scans (scripts/Motion/lidar_sensor.py, as robot-core's Scan) and the pose
-// (scripts/Motion/field_frame.py's TruthPose: true pose plus Gaussian noise).
+// The sim side makes the scans (scripts/Perception/Lidar/lidar_sensor.py, as robot-core's Scan) and the pose
+// (scripts/Perception/field_frame.py's TruthPose: true pose plus Gaussian noise).
 //
 // Frames and units are robot-core's: field frame (field-centre origin, +x away from the red driver
 // station), inches, theta 0 along +y and pi/2 along +x (clockwise), times in us on one clock (the
@@ -36,7 +36,7 @@
 #endif
 
 static_assert(FRAME_OUTCOME_COUNT == 10,
-              "FrameOutcome changed: update OUTCOMES in scripts/Motion/lidar_bridge.py");
+              "FrameOutcome changed: update OUTCOMES in scripts/Perception/Lidar/lidar_bridge.py");
 
 // lidar_bridge_step result when the bridge itself failed (the rest are robot-core's FrameOutcome)
 constexpr int BRIDGE_ERROR = -1;
@@ -181,7 +181,7 @@ BRIDGE_API int lidar_bridge_add_scan(Bridge* bridge, int sensorId, int64_t tStar
 // TODO(robot-core): slow frames once a second. While correcting an offset start, one frame in ten takes
 // 340-520 ms (others ~30 ms; ~10 ms while tracking), on the frames where the heading-ambiguity check
 // re-runs ICP at the other 90 deg rotations (LIDAR_AMBIGUITY_EVERY_FRAMES = 10). Too slow for 10 Hz,
-// and the Nano is slower. Repro: scripts/Motion/test_lidar_bridge.py, case 2. Until then the sim should
+// and the Nano is slower. Repro: scripts/Perception/Lidar/test_lidar_bridge.py, case 2. Until then the sim should
 // run this on a background thread so it doesn't stall physics.
 // TODO(robot-core): ICP hits LIDAR_ICP_MAX_ITERS (30) on about a third of tracking frames (NOT_CONVERGED
 // flag) even though those poses are accurate (0.19 in / 0.19 deg mean error): check the convergence

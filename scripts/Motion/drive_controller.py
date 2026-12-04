@@ -66,11 +66,17 @@ def find_motion_dir():
     )
 
 
-_motion_dir = str(find_motion_dir())
-if _motion_dir not in sys.path:
-    sys.path.insert(0, _motion_dir)
+_motion_dir = find_motion_dir()
+# scripts/Motion, scripts/Perception (field_frame) and scripts/Perception/Lidar
+for _folder in (
+    _motion_dir,
+    _motion_dir.parent / "Perception",
+    _motion_dir.parent / "Perception" / "Lidar",
+):
+    if str(_folder) not in sys.path:
+        sys.path.insert(0, str(_folder))
 # Isaac Sim's Python caches each folder's file list, so a module added to
-# scripts/Motion while it runs wouldn't be found without this.
+# scripts/ while it runs wouldn't be found without this.
 importlib.invalidate_caches()
 
 import autonomous  # noqa: E402
@@ -78,6 +84,9 @@ import autonomous  # noqa: E402
 import controller_registry  # noqa: E402
 import drivetrain_config as config  # noqa: E402
 import drivetrain_model as model  # noqa: E402
+import field_frame  # noqa: E402
+import lidar_bridge  # noqa: E402
+import lidar_localizer  # noqa: E402
 import lidar_sensor  # noqa: E402
 import mpc_bridge  # noqa: E402
 import mpc_constraints  # noqa: E402
@@ -94,7 +103,10 @@ mpc_constraints = importlib.reload(mpc_constraints)
 tunable_constants = importlib.reload(tunable_constants)
 trial_metrics = importlib.reload(trial_metrics)
 model = importlib.reload(model)
+field_frame = importlib.reload(field_frame)
+lidar_bridge = importlib.reload(lidar_bridge)
 lidar_sensor = importlib.reload(lidar_sensor)
+lidar_localizer = importlib.reload(lidar_localizer)
 autonomous = importlib.reload(autonomous)
 path_display = importlib.reload(path_display)
 
@@ -244,6 +256,8 @@ class DriveController:
         # can only clear every point at once, so all of them are redrawn
         # whenever one set changes.
         self.markers = {}
+        # Line sets by name, the same way: (starts, ends, colors, widths).
+        self.line_markers = {}
         # Simulated LiDARs on the first robot (lidar_sensor.SimLidars), the
         # last full sweep from each sensor by id, and sweep counts since the
         # last LiDAR status line.
@@ -251,6 +265,12 @@ class DriveController:
         self.lidar_scans = {}
         self.lidar_counts = {}
         self.lidar_status_time = None
+        # robot-core's LiDAR localization on the first robot
+        # (lidar_localizer.LidarLocalizer), and whether the robot was just
+        # moved so the EKF must be reset to it.
+        self.localizer = None
+        self.localizer_reset_pending = False
+        self.lidar_pose_drawn = None
 
         self.timeline = omni.timeline.get_timeline_interface()
 
@@ -277,6 +297,17 @@ class DriveController:
             except Exception as error:
                 carb.log_error(f"LiDAR not loaded: {error}")
                 self.lidar = None
+        if self.lidar is not None and config.LIDAR_LOCALIZATION:
+            try:
+                self.localizer = lidar_localizer.LidarLocalizer()
+                print(
+                    "LiDAR localization: robot-core's pipeline, static map "
+                    f"slice at {config.LIDAR_MOUNTS[0]['height_in']:g} in "
+                    f"({self.localizer.map_points} points)"
+                )
+            except Exception as error:
+                carb.log_error(f"LiDAR localization not loaded: {error}")
+                self.localizer = None
 
         self.physics_callback = SimulationManager.register_callback(
             self.on_physics_step, event=SimulationEvent.PHYSICS_PRE_STEP
@@ -374,7 +405,7 @@ class DriveController:
             self.check_physics_rate(dt)
 
         if self.lidar is not None:
-            self.update_lidar()
+            self.update_lidar(positions[0], orientations[0])
 
         # The robot is moved to the path start here, between physics steps,
         # and the MPC takes over from the next step.
@@ -598,6 +629,8 @@ class DriveController:
         # sweeps in progress straddle the jump to the start pose
         if self.lidar is not None:
             self.lidar.reset()
+        # the EKF jumps to the new pose on the next step, once it's read back
+        self.localizer_reset_pending = True
 
         self.output(
             f"Autonomous: {self.autonomous.bridge.path_count} paths from "
@@ -660,8 +693,20 @@ class DriveController:
         )
         self.redraw_markers()
 
+    def set_lines(self, name, starts, ends, color, width):
+        """Draw lines from starts to ends (m) as the line set name,
+        replacing its last lines; the other sets stay.
+        """
+        self.line_markers[name] = (
+            list(starts), list(ends), [color] * len(starts),
+            [width] * len(starts),
+        )
+        self.redraw_markers()
+
     def clear_markers(self, name):
-        if self.markers.pop(name, None) is not None:
+        had_points = self.markers.pop(name, None) is not None
+        had_lines = self.line_markers.pop(name, None) is not None
+        if had_points or had_lines:
             self.redraw_markers()
 
     def redraw_markers(self):
@@ -669,6 +714,17 @@ class DriveController:
         if draw is None:
             return
         draw.clear_points()
+        draw.clear_lines()
+        starts, ends, line_colors, widths = [], [], [], []
+        for line_starts, line_ends, colors, line_widths in (
+            self.line_markers.values()
+        ):
+            starts += line_starts
+            ends += line_ends
+            line_colors += colors
+            widths += line_widths
+        if starts:
+            draw.draw_lines(starts, ends, line_colors, widths)
         positions, colors, sizes = [], [], []
         for marker_positions, marker_colors, marker_sizes in (
             self.markers.values()
@@ -679,11 +735,15 @@ class DriveController:
         if positions:
             draw.draw_points(positions, colors, sizes)
 
-    def update_lidar(self):
+    def update_lidar(self, position, orientation):
         """Read the LiDARs' last physics step, keep each finished sweep, and
-        draw it if config.SHOW_LIDAR.
+        draw it if config.SHOW_LIDAR. The first robot's true pose (position,
+        orientation quaternion) and the sweeps go to the localization.
         """
-        for scan, world_points in self.lidar.update():
+        finished = self.lidar.update()
+        if self.localizer is not None:
+            self.update_localizer(position, orientation, finished)
+        for scan, world_points in finished:
             sensor_id = scan.sensor_id
             self.lidar_scans[sensor_id] = scan
             self.lidar_counts[sensor_id] = self.lidar_counts.get(sensor_id, 0) + 1
@@ -694,6 +754,44 @@ class DriveController:
                     colors[sensor_id % len(colors)], config.LIDAR_POINT_SIZE,
                 )
             self.print_lidar_status(scan.t_end_us / 1e6)
+
+    def update_localizer(self, position, orientation, finished):
+        """Queue this step's pose and sweeps for robot-core's localization,
+        and draw the last pose it published."""
+        t = self.lidar.time
+        if t is None:
+            return
+        rotation = quaternion_to_matrix(orientation)
+        yaw = math.atan2(rotation[1][0], rotation[0][0])
+        world_pose = (float(position[0]), float(position[1]), yaw)
+        if self.localizer_reset_pending:
+            self.localizer_reset_pending = False
+            self.localizer.reset(t, world_pose)
+        self.localizer.update(t, world_pose, [scan for scan, _ in finished])
+        if not finished or not config.SHOW_LIDAR_POSE:
+            return
+        measurement = self.localizer.snapshot()["measurement"]
+        if measurement == self.lidar_pose_drawn:
+            return
+        self.lidar_pose_drawn = measurement
+        if measurement is None:
+            self.clear_markers("lidar_pose")
+            return
+        # a dot at the pose and a line along its heading
+        x, y, _ = field_frame.world_from_field(*measurement)
+        length = config.LIDAR_POSE_LINE_LENGTH
+        ahead = (measurement[0] + length * math.sin(measurement[2]),
+                 measurement[1] + length * math.cos(measurement[2]),
+                 measurement[2])
+        ax, ay, _ = field_frame.world_from_field(*ahead)
+        z = float(position[2])
+        self.markers["lidar_pose"] = (
+            [(x, y, z)], [config.LIDAR_POSE_COLOR], [config.LIDAR_POSE_SIZE],
+        )
+        self.set_lines(
+            "lidar_pose", [(x, y, z)], [(ax, ay, z)],
+            config.LIDAR_POSE_COLOR, config.LIDAR_POSE_LINE_WIDTH,
+        )
 
     def print_lidar_status(self, now):
         """Every config.LIDAR_STATUS_INTERVAL s of sim time, print each
@@ -715,8 +813,41 @@ class DriveController:
                 f" ({min(ranges):.0f}-{max(ranges):.0f} in)"
             )
         print("LiDAR: " + "; ".join(parts))
+        if self.localizer is not None:
+            print(self.localization_status())
         self.lidar_counts = {}
         self.lidar_status_time = now
+
+    def localization_status(self):
+        """One line on robot-core's localization since the last one: frame
+        outcomes, published pose error against the truth, frame times."""
+        snap = self.localizer.snapshot(clear=True)
+        frames = sum(v for k, v in snap["outcomes"].items() if k != "NO_CLOUD")
+        line = (
+            f"LiDAR localization: {snap['outcomes']['PUBLISHED']}/{frames} "
+            "frames published"
+        )
+        rejected = {k: v for k, v in snap["outcomes"].items()
+                    if k not in ("PUBLISHED", "NO_CLOUD")}
+        if rejected:
+            line += " (" + ", ".join(
+                f"{k} {v}" for k, v in sorted(rejected.items())) + ")"
+        if snap["errors"]:
+            position = [e[0] for e in snap["errors"]]
+            heading = [e[1] for e in snap["errors"]]
+            line += (
+                f"; error vs truth {sum(position) / len(position):.2f} in "
+                f"(max {max(position):.2f}), "
+                f"{sum(heading) / len(heading):.2f} deg "
+                f"(max {max(heading):.2f})"
+            )
+        if snap["step_ms"]:
+            ms = sorted(snap["step_ms"])
+            line += (f"; frame {ms[len(ms) // 2]:.0f} ms median, "
+                     f"{ms[-1]:.0f} ms max")
+        if snap["backlog"] > 20:
+            line += f"; {snap['backlog']} queued (falling behind)"
+        return line
 
     def get_debug_draw(self):
         """Isaac Sim's debug draw interface, or None if it isn't available.
@@ -736,9 +867,12 @@ class DriveController:
 
     def clear_debug_points(self):
         self.markers.clear()
+        self.line_markers.clear()
+        self.lidar_pose_drawn = None
         draw = self.debug_draw or None
         if draw is not None:
             draw.clear_points()
+            draw.clear_lines()
 
     def cancel_autonomous(self, reason=None, status="cancelled"):
         """Stop autonomous, if running, and brake. A trial in progress
@@ -866,6 +1000,9 @@ class DriveController:
         self.cancel_autonomous("the controller was reloaded")
         self.clear_debug_points()
         self.clear_input()
+        if self.localizer is not None:
+            self.localizer.close()
+            self.localizer = None
         if self.lidar is not None:
             self.lidar.close()
             self.lidar = None
