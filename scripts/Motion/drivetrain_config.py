@@ -377,11 +377,6 @@ CLOSEST_POINT_SIZE = 15  # pixels
 LIDAR_ENABLED = True
 LIDAR_NUM_SENSORS = int(_robot["LIDAR_NUM_SENSORS"])
 LIDAR_SWEEP_PERIOD = _robot["LIDAR_SWEEP_US"] / 1e6  # s, 10 Hz on the C1
-# Sim-only scan plane height above the floor (in) for every sensor, in place
-# of robot-core's LIDAR_<i>_HEIGHT_IN (8 in). None uses robot-core's. The
-# static map robot-core matches against is a slice at a height, so load it
-# at this height too.
-LIDAR_HEIGHT_OVERRIDE = 4.0
 # Sim-only mount positions, in place of robot-core's placeholder
 # LIDAR_<i>_X_IN / _Y_IN: sensor 0 on the front-right corner and sensor 1 on
 # the back-left corner of robot-core's footprint (LIDAR_FOOTPRINT_*), both
@@ -410,10 +405,8 @@ LIDAR_MOUNTS = tuple(
         "x_in": LIDAR_CORNER_MOUNTS[i].get("x_in", _robot[f"LIDAR_{i}_X_IN"]),
         "y_in": LIDAR_CORNER_MOUNTS[i].get("y_in", _robot[f"LIDAR_{i}_Y_IN"]),
         "psi_rad": _robot[f"LIDAR_{i}_PSI_RAD"],
-        "height_in": (
-            _robot[f"LIDAR_{i}_HEIGHT_IN"] if LIDAR_HEIGHT_OVERRIDE is None
-            else LIDAR_HEIGHT_OVERRIDE
-        ),
+        # scan plane height; robot-core's static map is loaded as the slice at it
+        "height_in": _robot[f"LIDAR_{i}_HEIGHT_IN"],
         "blocked": tuple(
             (math.radians(start), math.radians(end))
             for start, end in LIDAR_CORNER_MOUNTS[i].get("blocked_deg", ())
