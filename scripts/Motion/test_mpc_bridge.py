@@ -25,9 +25,91 @@ import trial_metrics
 import tunable_constants
 
 
+# Offline-only safety net for robot-core's end-of-path check, which finishes
+# only once the closest path sample is within END_TOLERANCE of the end. That
+# sample only moves forward, so a robot that swings wide near the end and
+# turns back never finishes, and the MPC can then drive it off at full
+# voltage. Once robot-core's distance left along the path is under
+# END_SAFETY_REMAINING, this also finishes the path when the robot is moving
+# away from the end point again (by END_SAFETY_RETREAT from its closest), or
+# is past the line through the end square to the path and within
+# END_SAFETY_LATERAL of the path's line beyond the end. It runs after
+# robot-core's own check each control step, so normal finishes are unchanged.
+# TODO(robot-core): replace this with the real fixes in PathFollower / the
+# MPC: (1) don't let the reference collapse onto the end point near the end
+# (extend it along the final heading, or linearize about the predicted
+# trajectory), and (3) a runaway guard (stop when far off the path or
+# turned 90+ deg away near the end). Then remove this safety net.
+END_SAFETY_REMAINING = 3.0  # in
+END_SAFETY_RETREAT = 0.25  # in
+END_SAFETY_LATERAL = 6.0  # in
+
+
+def past_end(samples, x, y):
+    """True if (x, y) in is past the line through the path's end square to
+    it, and within END_SAFETY_LATERAL of the path's line beyond the end.
+    """
+    end_x, end_y = samples[-1][:2]
+    # final direction of travel along the path, from a few samples back
+    back_x, back_y = samples[max(0, len(samples) - 5)][:2]
+    length = math.hypot(end_x - back_x, end_y - back_y)
+    if length < 1e-9:
+        return False
+    along_x, along_y = (end_x - back_x) / length, (end_y - back_y) / length
+    past = (x - end_x) * along_x + (y - end_y) * along_y
+    lateral = abs(-(x - end_x) * along_y + (y - end_y) * along_x)
+    return past >= 0.0 and lateral <= END_SAFETY_LATERAL
+
+
+class OfflineAutonomous(autonomous.Autonomous):
+    """autonomous.Autonomous with the end-of-path safety net above."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._paths = {}  # path index -> (samples, polyline length in)
+        self._closest = {}  # nearest the robot has been to each path's end (in)
+
+    def _control(self, x, y, heading, omega_left, omega_right):
+        # robot-core's own check goes first; only a path it left running is
+        # checked here
+        result = self.results[-1]
+        super()._control(x, y, heading, omega_left, omega_right)
+        if self.done or result.finished or result is not self.results[-1]:
+            return
+        if result.index not in self._paths:
+            samples = self.bridge.samples(result.index)
+            length = sum(
+                math.dist(a[:2], b[:2]) for a, b in zip(samples, samples[1:])
+            )
+            self._paths[result.index] = (samples, length)
+        samples, length = self._paths[result.index]
+        tracking = self.bridge.tracking()
+        if tracking is None:
+            return
+        remaining = length * (1.0 - tracking[2])
+        distance = math.hypot(x - samples[-1][0], y - samples[-1][1])
+        closest = self._closest.get(result.index, math.inf)
+        self._closest[result.index] = min(closest, distance)
+
+        # both need robot-core's progress near the end, or a path that ends
+        # where it starts (a loop) would finish at once
+        if remaining > END_SAFETY_REMAINING:
+            return
+        turned_back = distance > closest + END_SAFETY_RETREAT
+        if turned_back or past_end(samples, x, y):
+            self.log(
+                f"Path {result.index}: safety net finished it at "
+                f"({x:.1f}, {y:.1f}) in, {remaining:.2f} in short along the "
+                "path; robot-core's end check didn't."
+            )
+            # brakes after the last path; the brake is queued after this
+            # step's command, so it's the one applied
+            self._finish_path(result)
+
+
 def run(path_file, overrides):
     """Drive every path in path_file. Returns an autonomous.TrialResult."""
-    run = autonomous.Autonomous(
+    run = OfflineAutonomous(
         path_file, log=lambda line: print("  " + line), overrides=overrides
     )
     x, y, heading = run.start_pose()
