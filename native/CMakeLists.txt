@@ -31,7 +31,14 @@ target_link_libraries(als_dump PRIVATE robotcore_mpc)
 # robot-core MPC path following for the sim, loaded from Python with ctypes (scripts/Motion/mpc_bridge.py)
 add_library(mpc_bridge SHARED tools/mpc_bridge.cpp)
 target_link_libraries(mpc_bridge PRIVATE robotcore_mpc)
-# put the DLL next to als_dump in build/ rather than a subfolder
-set_target_properties(mpc_bridge PROPERTIES
+# robot-core LiDAR localization for the sim, loaded from Python with ctypes (scripts/Motion/lidar_bridge.py)
+add_library(lidar_bridge SHARED tools/lidar_bridge.cpp)
+target_link_libraries(lidar_bridge PRIVATE robotcore_lidar robotcore_ekf robotcore_lidar_driver)
+if(MSVC)
+    target_compile_options(lidar_bridge PRIVATE /bigobj)
+endif()
+
+# put the DLLs next to als_dump in build/ rather than a subfolder
+set_target_properties(mpc_bridge lidar_bridge PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
     LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
