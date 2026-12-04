@@ -78,6 +78,7 @@ import autonomous  # noqa: E402
 import controller_registry  # noqa: E402
 import drivetrain_config as config  # noqa: E402
 import drivetrain_model as model  # noqa: E402
+import lidar_sensor  # noqa: E402
 import mpc_bridge  # noqa: E402
 import mpc_constraints  # noqa: E402
 import path_display  # noqa: E402
@@ -93,6 +94,7 @@ mpc_constraints = importlib.reload(mpc_constraints)
 tunable_constants = importlib.reload(tunable_constants)
 trial_metrics = importlib.reload(trial_metrics)
 model = importlib.reload(model)
+lidar_sensor = importlib.reload(lidar_sensor)
 autonomous = importlib.reload(autonomous)
 path_display = importlib.reload(path_display)
 
@@ -238,6 +240,17 @@ class DriveController:
         # Isaac Sim's debug draw interface: None until first used, False if
         # it couldn't be loaded.
         self.debug_draw = None
+        # Debug draw markers by name: (positions, colors, sizes). Debug draw
+        # can only clear every point at once, so all of them are redrawn
+        # whenever one set changes.
+        self.markers = {}
+        # Simulated LiDARs on the first robot (lidar_sensor.SimLidars), the
+        # last full sweep from each sensor by id, and sweep counts since the
+        # last LiDAR status line.
+        self.lidar = None
+        self.lidar_scans = {}
+        self.lidar_counts = {}
+        self.lidar_status_time = None
 
         self.timeline = omni.timeline.get_timeline_interface()
 
@@ -248,6 +261,18 @@ class DriveController:
             setup_rigid_body(prim)
         setup_robot_material(omni.usd.get_context().get_stage(), self.prims)
         self.robots = RigidPrim([str(prim.GetPath()) for prim in self.prims])
+
+        if config.LIDAR_ENABLED:
+            # A LiDAR problem shouldn't stop the robot from driving.
+            try:
+                self.lidar = lidar_sensor.SimLidars(self.prims[0])
+                print(
+                    f"LiDAR: {len(self.lidar.sensors)} sensors on "
+                    f"{self.prims[0].GetPath()}"
+                )
+            except Exception as error:
+                carb.log_error(f"LiDAR not loaded: {error}")
+                self.lidar = None
 
         self.physics_callback = SimulationManager.register_callback(
             self.on_physics_step, event=SimulationEvent.PHYSICS_PRE_STEP
@@ -343,6 +368,9 @@ class DriveController:
         if not self.rate_checked:
             self.rate_checked = True
             self.check_physics_rate(dt)
+
+        if self.lidar is not None:
+            self.update_lidar()
 
         # The robot is moved to the path start here, between physics steps,
         # and the MPC takes over from the next step.
@@ -563,6 +591,9 @@ class DriveController:
         )
         self.keys.clear()
         self.set_voltages(0.0, 0.0, brake=True)
+        # sweeps in progress straddle the jump to the start pose
+        if self.lidar is not None:
+            self.lidar.reset()
 
         self.output(
             f"Autonomous: {self.autonomous.bridge.path_count} paths from "
@@ -598,25 +629,90 @@ class DriveController:
         if self.autonomous.done and v_left == 0.0 and v_right == 0.0:
             run, self.autonomous = self.autonomous, None
             run.close()
-            self.clear_debug_points()
+            self.clear_markers("closest")
             self.end_trial(run)
 
     def draw_closest_point(self):
         """Mark the path point the follower has matched the robot to."""
-        draw = self.get_debug_draw()
         point = self.autonomous.bridge.closest_point()
-        if draw is None or point is None:
+        if point is None:
             return
         position = (
             point[0] * config.INCH,
             point[1] * config.INCH,
             config.PATH_DISPLAY_HEIGHT + 0.01,
         )
-        draw.clear_points()
-        draw.draw_points(
-            [position], [config.CLOSEST_POINT_COLOR],
-            [config.CLOSEST_POINT_SIZE],
+        self.set_markers(
+            "closest", [position], config.CLOSEST_POINT_COLOR,
+            config.CLOSEST_POINT_SIZE,
         )
+
+    def set_markers(self, name, positions, color, size):
+        """Draw positions (m) as the marker set name, replacing its last
+        positions; the other sets stay.
+        """
+        self.markers[name] = (
+            list(positions), [color] * len(positions), [size] * len(positions)
+        )
+        self.redraw_markers()
+
+    def clear_markers(self, name):
+        if self.markers.pop(name, None) is not None:
+            self.redraw_markers()
+
+    def redraw_markers(self):
+        draw = self.get_debug_draw()
+        if draw is None:
+            return
+        draw.clear_points()
+        positions, colors, sizes = [], [], []
+        for marker_positions, marker_colors, marker_sizes in (
+            self.markers.values()
+        ):
+            positions += marker_positions
+            colors += marker_colors
+            sizes += marker_sizes
+        if positions:
+            draw.draw_points(positions, colors, sizes)
+
+    def update_lidar(self):
+        """Read the LiDARs' last physics step, keep each finished sweep, and
+        draw it if config.SHOW_LIDAR.
+        """
+        for scan, world_points in self.lidar.update():
+            sensor_id = scan.sensor_id
+            self.lidar_scans[sensor_id] = scan
+            self.lidar_counts[sensor_id] = self.lidar_counts.get(sensor_id, 0) + 1
+            if config.SHOW_LIDAR:
+                colors = config.LIDAR_POINT_COLORS
+                self.set_markers(
+                    f"lidar{sensor_id}", world_points,
+                    colors[sensor_id % len(colors)], config.LIDAR_POINT_SIZE,
+                )
+            self.print_lidar_status(scan.t_end_us / 1e6)
+
+    def print_lidar_status(self, now):
+        """Every config.LIDAR_STATUS_INTERVAL s of sim time, print each
+        sensor's sweep rate and the size of its last sweep.
+        """
+        if self.lidar_status_time is None:
+            self.lidar_status_time = now
+            return
+        elapsed = now - self.lidar_status_time
+        if elapsed < config.LIDAR_STATUS_INTERVAL:
+            return
+        parts = []
+        for sensor_id in sorted(self.lidar_scans):
+            scan = self.lidar_scans[sensor_id]
+            rate = self.lidar_counts.get(sensor_id, 0) / elapsed
+            ranges = [p.range_in for p in scan.points]
+            parts.append(
+                f"sensor {sensor_id} {rate:.1f} Hz, {len(scan.points)} points"
+                f" ({min(ranges):.0f}-{max(ranges):.0f} in)"
+            )
+        print("LiDAR: " + "; ".join(parts))
+        self.lidar_counts = {}
+        self.lidar_status_time = now
 
     def get_debug_draw(self):
         """Isaac Sim's debug draw interface, or None if it isn't available.
@@ -635,6 +731,7 @@ class DriveController:
         return self.debug_draw or None
 
     def clear_debug_points(self):
+        self.markers.clear()
         draw = self.debug_draw or None
         if draw is not None:
             draw.clear_points()
@@ -647,7 +744,7 @@ class DriveController:
             return
         run, self.autonomous = self.autonomous, None
         run.close()
-        self.clear_debug_points()
+        self.clear_markers("closest")
         self.set_voltages(0.0, 0.0, brake=True)
         if reason:
             self.output(f"Autonomous stopped: {reason}.")
@@ -765,6 +862,9 @@ class DriveController:
         self.cancel_autonomous("the controller was reloaded")
         self.clear_debug_points()
         self.clear_input()
+        if self.lidar is not None:
+            self.lidar.close()
+            self.lidar = None
 
         if self.physics_callback is not None:
             SimulationManager.deregister_callback(self.physics_callback)

@@ -370,6 +370,50 @@ SHOW_CLOSEST_POINT = True
 CLOSEST_POINT_COLOR = (0.1, 0.5, 1.0, 1.0)  # RGBA, blue
 CLOSEST_POINT_SIZE = 15  # pixels
 
+# Simulated LiDAR (lidar_sensor.py): robot-core's Slamtec RPLIDAR C1s, as
+# PhysX raycasts on the first robot. Mounts and sweep period come from
+# robot-core's constants.h (LIDAR_<i>_X_IN, _Y_IN, _PSI_RAD, _HEIGHT_IN,
+# LIDAR_SWEEP_US); the rest is sim-only.
+LIDAR_ENABLED = True
+LIDAR_NUM_SENSORS = int(_robot["LIDAR_NUM_SENSORS"])
+LIDAR_SWEEP_PERIOD = _robot["LIDAR_SWEEP_US"] / 1e6  # s, 10 Hz on the C1
+# robot-core robot frame: x sideways (+ right at heading 0), y forward, yaw
+# clockwise-positive; height is the scan plane above the floor.
+LIDAR_MOUNTS = tuple(
+    {
+        "sensor_id": i,
+        "x_in": _robot[f"LIDAR_{i}_X_IN"],
+        "y_in": _robot[f"LIDAR_{i}_Y_IN"],
+        "psi_rad": _robot[f"LIDAR_{i}_PSI_RAD"],
+        "height_in": _robot[f"LIDAR_{i}_HEIGHT_IN"],
+    }
+    for i in range(LIDAR_NUM_SENSORS)
+)
+# C1: 5 kHz sample rate at 10 Hz, so 500 samples (0.72 deg) per sweep.
+LIDAR_SAMPLES_PER_SWEEP = 500
+# C1 range limits (m). robot-core applies its own LIDAR_R_MIN_IN / R_MAX.
+LIDAR_MIN_RANGE = 0.05
+LIDAR_MAX_RANGE = 12.0
+# Gaussian range noise (in, std dev); the C1 datasheet gives about +/-30 mm.
+LIDAR_RANGE_NOISE = 0.5
+# Fraction of samples that return nothing, like a dark or glancing surface.
+LIDAR_DROPOUT = 0.0
+# Where each sensor's head starts its turn, as a fraction of a sweep, so the
+# two sensors aren't in lockstep.
+LIDAR_PHASES = (0.0, 0.37)
+# Quality reported for every return (the SDK's 0-255 strength; 0 is dropped).
+LIDAR_QUALITY = 47
+# Noise seed, so runs repeat. None draws a new seed each run.
+LIDAR_SEED = 0
+
+# Debug: draw each sensor's last full sweep on the field.
+SHOW_LIDAR = True
+LIDAR_POINT_COLORS = ((1.0, 0.2, 0.2, 1.0), (1.0, 0.8, 0.1, 1.0))  # RGBA
+LIDAR_POINT_SIZE = 5  # pixels
+# Seconds of sim time between LiDAR status lines in the Console (sweep rate
+# and points per sweep per sensor).
+LIDAR_STATUS_INTERVAL = 5.0
+
 # Robot position and path output (status lines, autonomous placement and
 # per-path results). Overwritten each time the controller loads;
 # gitignored.
