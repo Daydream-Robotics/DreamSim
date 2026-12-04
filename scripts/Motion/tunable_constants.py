@@ -5,7 +5,8 @@ Every constant in robot-core's constants.h falls into one kind:
     TUNABLE       applied by the bridge at runtime; can be overridden
     PHYSICAL      applied at runtime, but describes the robot or field and
                   must match the sim's physics: locked
-    COMPILE_TIME  sizes the MPC's matrices; needs a rebuild to change
+    COMPILE_TIME  built into the MPC (its matrix sizes, or read directly
+                  rather than through its parameters); needs a rebuild
     NOT_SIMULATED nothing in the sim reads it (ports, PIDs, odometry, ...)
 
 REGISTRY lists the first three; anything else is NOT_SIMULATED. Adding a
@@ -53,7 +54,6 @@ REGISTRY = {
     # reference generation
     "MPC_A_MAX": Binding(TUNABLE, "a_max"),
     "MPC_A_LAT_MAX": Binding(TUNABLE, "a_lat_max"),
-    "MPC_V_REF_MIN": Binding(TUNABLE, "v_ref_min"),
     # path follower
     "PATH_SEARCH_AHEAD": Binding(TUNABLE, "path_search_ahead"),
     "END_TOLERANCE": Binding(TUNABLE, "end_tolerance"),
@@ -79,6 +79,13 @@ REGISTRY = {
     ),
     "DRIVE_GEAR_RATIO": Binding(PHYSICAL, note="read by the sim's physics"),
     "TRACK_WIDTH": Binding(PHYSICAL, note="read by the sim's physics"),
+    # read directly by robot-core's reference, not through its parameters
+    "MPC_REF_MAX_LAG_IN": Binding(
+        COMPILE_TIME, note="read directly by the reference; rebuild"
+    ),
+    "MPC_REF_REPLAN_DV": Binding(
+        COMPILE_TIME, note="read directly by the reference; rebuild"
+    ),
     # matrix sizes
     "MPC_PREDICTION_HORIZON": Binding(
         COMPILE_TIME, note="sizes the MPC's matrices"

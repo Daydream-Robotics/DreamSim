@@ -174,7 +174,7 @@ class Autonomous:
                 self.log("Autonomous stopped: path timed out.")
                 self.done = True
                 self.outcome = TIMED_OUT
-                self._send(0.0, 0.0, brake=True)
+                self._stop_drive()
         self._step += 1
         return self._applied
 
@@ -206,6 +206,11 @@ class Autonomous:
         if self.constraint_log is not None:
             self.log(self.constraint_log.tally.summary())
 
+    def _stop_drive(self):
+        """Brake to 0 V (PathFollower::stop), so the next path resets."""
+        self.bridge.stop()
+        self._send(0.0, 0.0, brake=True)
+
     def _send(self, v_left, v_right, brake=False):
         apply_at = self._step + config.STEPS_OF_COMMAND_DELAY
         self._pending.append((apply_at, v_left, v_right, brake))
@@ -227,10 +232,12 @@ class Autonomous:
                 result.finished = True
                 self._end_metrics(result, progress=1.0)
                 self._log_result(result)
-                self._send(0.0, 0.0, brake=True)
+                # Like robot-core, the drive keeps its last command into the
+                # next path, and stops only after the last one.
                 if result.index + 1 < self.bridge.path_count:
                     self._start_path(result.index + 1)
                     continue
+                self._stop_drive()
                 self.done = True
                 self.outcome = FINISHED
                 self.log("Autonomous complete.")
@@ -241,7 +248,7 @@ class Autonomous:
                 self.log("Autonomous stopped: MPC bridge error.")
                 self.done = True
                 self.outcome = BRIDGE_ERROR
-                self._send(0.0, 0.0, brake=True)
+                self._stop_drive()
                 return
 
             result.metrics.control_step(

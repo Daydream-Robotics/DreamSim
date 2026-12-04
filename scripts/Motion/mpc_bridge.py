@@ -51,7 +51,6 @@ PARAM_NAMES = (
     "omega_wheel_max",
     "a_max",
     "a_lat_max",
-    "v_ref_min",
     "path_search_ahead",
     "end_tolerance",
 )
@@ -132,6 +131,8 @@ def _load_library():
     library.mpc_bridge_closest_point.restype = ctypes.c_int
     library.mpc_bridge_set_path.argtypes = [ctypes.c_void_p, ctypes.c_int]
     library.mpc_bridge_set_path.restype = ctypes.c_int
+    library.mpc_bridge_stop.argtypes = [ctypes.c_void_p]
+    library.mpc_bridge_stop.restype = None
     library.mpc_bridge_step.argtypes = (
         [ctypes.c_void_p] + [ctypes.c_double] * 7 + [_double_p] * 4
     )
@@ -298,9 +299,16 @@ class MpcBridge:
                 bool(reversed_.value))
 
     def set_path(self, index):
-        """Start following path index (0-based)."""
+        """Start following path index (0-based). Like robot-core, the MPC
+        continues from the last command unless stop() was called (or no
+        path ran yet), so chained paths don't restart from 0 V.
+        """
         if self._library.mpc_bridge_set_path(self._handle, index) != 0:
             raise IndexError(f"No path {index} (have {self.path_count})")
+
+    def stop(self):
+        """The drive was stopped: the next set_path starts from rest."""
+        self._library.mpc_bridge_stop(self._handle)
 
     def step(self, x, y, theta, omega_left, omega_right, battery_volts=12.0,
              age=0.0):

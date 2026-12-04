@@ -315,7 +315,6 @@ MPC_PATH_TIMEOUT = 30.0
 #   delta_u_min          largest voltage drop per step (V, negative)
 #   a_max                reference accel/decel limit (in/s^2)
 #   a_lat_max            reference sideways accel limit in corners
-#   v_ref_min            reference speed floor (in/s)
 #   path_search_ahead    how far ahead the closest-point search looks (in)
 #   end_tolerance        distance from the end that finishes a path (in)
 #   v_max, x_field_max, y_field_max, omega_wheel_max   limits
