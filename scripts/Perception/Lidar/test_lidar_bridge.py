@@ -11,7 +11,7 @@ runs them through the bridge with field_frame.TruthPose as the EKF's pose.
    LiDAR should pull main_ekf_ back onto it.
 
 usage (from the repo root, after scripts\\build_native.bat):
-    python scripts/Motion/test_lidar_bridge.py
+    python scripts/Perception/Lidar/test_lidar_bridge.py
 """
 
 import math
@@ -21,6 +21,13 @@ from collections import Counter
 
 import numpy as np
 import yaml
+
+from pathlib import Path
+
+# scripts/Motion (config, model) and scripts/Perception(/Lidar) on the path
+_SCRIPTS = Path(__file__).resolve().parents[2]
+for _folder in ("Motion", "Perception", "Perception/Lidar"):
+    sys.path.insert(0, str(_SCRIPTS / _folder))
 
 import drivetrain_config as config
 import field_frame

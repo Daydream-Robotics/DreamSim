@@ -9,12 +9,19 @@ and checks it lands on a wall. Also checks the sweep rate, point counts,
 stamps, that a wall on the robot's left reads bearing -90 deg (+90 on
 the right), and that the bearings looking across the robot are dropped.
 
-usage (from the repo root): python scripts/Motion/test_lidar_sensor.py
+usage (from the repo root): python scripts/Perception/Lidar/test_lidar_sensor.py
 """
 
 import math
 import random
 import sys
+
+from pathlib import Path
+
+# scripts/Motion (config, model) and scripts/Perception(/Lidar) on the path
+_SCRIPTS = Path(__file__).resolve().parents[2]
+for _folder in ("Motion", "Perception", "Perception/Lidar"):
+    sys.path.insert(0, str(_SCRIPTS / _folder))
 
 import drivetrain_config as config
 import drivetrain_model as model

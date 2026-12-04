@@ -438,6 +438,15 @@ LIDAR_SEED = 0
 # world-to-field mapping; set 180 (and switch the MPC over) when alliance
 # colours matter. field_frame.py converts between the two.
 FIELD_ROTATION_DEG = 0.0
+# Run robot-core's LiDAR localization (lidar_bridge.dll, built by
+# scripts\build_native.bat) on the first robot's scans, on its own thread.
+LIDAR_LOCALIZATION = True
+# Debug: draw the last pose it published: a dot, and a heading line.
+SHOW_LIDAR_POSE = True
+LIDAR_POSE_COLOR = (0.2, 1.0, 0.3, 1.0)  # RGBA, green
+LIDAR_POSE_SIZE = 14  # dot, pixels
+LIDAR_POSE_LINE_LENGTH = 8.0  # heading line, in
+LIDAR_POSE_LINE_WIDTH = 4  # pixels
 # Gaussian noise on the true pose given to robot-core's LiDAR pipeline in
 # place of the EKF's (std dev; in and deg).
 LIDAR_POSE_NOISE_XY = 0.1

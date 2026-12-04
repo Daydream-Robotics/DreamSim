@@ -319,6 +319,13 @@ class SimLidars:
         )
         return nearest[0]
 
+    @property
+    def time(self):
+        """Sim time (s) of the latest reading update() used, or None. Scan
+        stamps are on this clock."""
+        times = [s.last_time for s in self.sensors if s.last_time is not None]
+        return max(times) if times else None
+
     def reset(self):
         """Drop every sweep in progress, e.g. after the robot is moved."""
         for sensor in self.sensors:

@@ -1,12 +1,19 @@
 """Check field_frame.py without Isaac Sim.
 
-usage (from the repo root): python scripts/Motion/test_field_frame.py
+usage (from the repo root): python scripts/Perception/test_field_frame.py
 """
 
 import math
 import random
 import statistics
 import sys
+
+from pathlib import Path
+
+# scripts/Motion (config, model) and scripts/Perception(/Lidar) on the path
+_SCRIPTS = Path(__file__).resolve().parents[1]
+for _folder in ("Motion", "Perception", "Perception/Lidar"):
+    sys.path.insert(0, str(_SCRIPTS / _folder))
 
 import drivetrain_config as config
 import field_frame
