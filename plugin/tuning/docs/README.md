@@ -43,7 +43,7 @@ to run `scripts\build_native.bat` if it doesn't.
 ## Trials
 
 The **Trial** section runs autonomous once, with the current overrides, and
-shows how it went: finished, timed out, tipped, cancelled or failed, with
+shows how it went: finished, timed out, stuck, tipped, cancelled or failed, with
 each path's time and error and the values it ran with.
 
 It needs the drive controller loaded (run `scripts/Motion/drive_controller.py`
@@ -76,6 +76,15 @@ internet access.
   values, as a reference. Stop cancels the running trial without scoring
   it; a trial stopped from outside (keyboard, timeline, reload) also stops
   the study.
+- **Best trial:** lives in the study's journal file. **Apply best** writes
+  the named study's best trial to `tuning_overrides.json` and turns those
+  overrides on. Ticking "Apply the best trial as overrides when the study
+  stops" (off by default) does it automatically when a study ends. Feasible
+  trials win over lower-scoring infeasible ones. `constants.h` is never
+  changed: copy the values there once you're happy with them.
+
+A run that hasn't moved 0.5 in or turned 5° for 5 s ends as `stuck`
+(`MPC_STUCK_*` in `drivetrain_config.py`) and scores as unfinished.
 
 ## Metrics and objective
 

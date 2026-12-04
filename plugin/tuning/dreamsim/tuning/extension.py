@@ -99,7 +99,10 @@ class TuningExtension(omni.ext.IExt):
         # A weak proxy so the menu doesn't keep the extension alive after
         # it's disabled or hot-reloaded.
         proxy = weakref.proxy(self)
-        self._study = study.StudyRunner(lambda: proxy._show_study())
+        self._study = study.StudyRunner(
+            lambda: proxy._show_study(),
+            on_finish=lambda finished: proxy._study_finished(finished),
+        )
         self._menu_items = [
             MenuItemDescription(
                 name=MENU_GROUP,
@@ -341,6 +344,8 @@ class TuningExtension(omni.ext.IExt):
         self._study_name = ui.SimpleStringModel("mpc")
         self._study_trials = ui.SimpleIntModel(50)
         self._study_seed = ui.SimpleIntModel(0)
+        # Off by default: applying the best trial is manual (Apply best).
+        self._apply_best = ui.SimpleBoolModel(False)
         with ui.VStack(spacing=4, height=0):
             ui.Label(
                 "Runs trials back to back with the Trial section's path and "
@@ -374,6 +379,20 @@ class TuningExtension(omni.ext.IExt):
                 ui.Button(
                     "Stop", width=80, clicked_fn=self._study.stop,
                     tooltip="Stop; the running trial isn't scored",
+                )
+                ui.Button(
+                    "Apply best", width=100,
+                    clicked_fn=self._apply_best_trial,
+                    tooltip="Turn on overrides for the named study's best "
+                            "trial (feasible first)",
+                )
+            with ui.HStack(height=20, spacing=6):
+                ui.CheckBox(model=self._apply_best, width=18)
+                ui.Label(
+                    "Apply the best trial as overrides when the study "
+                    "stops",
+                    tooltip="Only sim overrides; constants.h is never "
+                            "changed",
                 )
             self._study_label = ui.Label(
                 "\n".join(self._study.status_lines), word_wrap=True,
@@ -427,6 +446,48 @@ class TuningExtension(omni.ext.IExt):
         self._study_label.style = {
             "color": GOOD if self._study.running else MUTED
         }
+
+    def _study_finished(self, finished):
+        if self._apply_best.as_bool:
+            self._apply_trial(study.best_trial(finished))
+
+    def _apply_best_trial(self):
+        if self._study.running:
+            self._show_study_error("Stop the study first.")
+            return
+        name = self._study_name.as_string.strip()
+        trial, error = study.load_best(STUDIES_DIR, name)
+        if error:
+            self._show_study_error(error)
+            return
+        self._apply_trial(trial)
+
+    def _apply_trial(self, trial):
+        """Turn on overrides for trial's searched constants (others are
+        kept, as the study searched on top of them).
+        """
+        if trial is None:
+            return
+        tunable, _ = _motion_modules()
+        overrides = tunable.load_overrides(OVERRIDES_FILE)
+        for name, value in trial.params.items():
+            overrides[name] = {"value": float(value), "enabled": True}
+        try:
+            tunable.save_overrides(OVERRIDES_FILE, overrides)
+        except OSError as error:
+            self._show_study_error(f"Couldn't save overrides: {error}")
+            return
+        self._overrides = overrides
+        if getattr(self, "_constants_frame", None) is not None:
+            self._constants_frame.rebuild()
+        feasible = trial.user_attrs.get("feasible", True)
+        note = (
+            f"Applied trial {trial.number} (score {trial.value:.4g}"
+            + ("" if feasible else ", infeasible") + ") as overrides."
+        )
+        carb.log_info(f"[MPC tuning] {note} {trial.params}")
+        if getattr(self, "_study_label", None) is not None:
+            self._study_label.text += "\n" + note
 
     def _show_study_error(self, text):
         self._study_label.text = text

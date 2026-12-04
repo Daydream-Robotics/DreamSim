@@ -10,6 +10,8 @@ Poses here are robot-core's: field frame, inches, heading 0 along +y and
 pi/2 along +x (clockwise).
 """
 
+import math
+
 import drivetrain_config as config
 import mpc_bridge
 import mpc_constraints
@@ -34,7 +36,7 @@ class PathResult:
         return self.steps / config.PHYSICS_STEPS_PER_SECOND
 
     def summary(self):
-        outcome = "finished" if self.finished else "TIMED OUT"
+        outcome = "finished" if self.finished else "NOT FINISHED"
         return (
             f"Path {self.index} {outcome} in {self.time:.2f} s: worst "
             f"{self.worst_off_path:.2f} in off the path, "
@@ -45,13 +47,14 @@ class PathResult:
 
 FINISHED = "finished"
 TIMED_OUT = "timed out"
+STUCK = "stuck"
 BRIDGE_ERROR = "bridge error"
 
 
 class TrialResult:
     """How one trial (an autonomous run started by run_trial) ended.
 
-    status is FINISHED, TIMED_OUT or BRIDGE_ERROR from the run, or
+    status is FINISHED, TIMED_OUT, STUCK or BRIDGE_ERROR from the run, or
     "tipped", "cancelled" or "error" when it was stopped from outside;
     reason says why for the last three. params are the bridge values it ran
     with (robot-core's plus overrides), results its PathResults, path_count
@@ -102,7 +105,7 @@ class TrialResult:
 class Autonomous:
     """Follows every path in a JerryIO file in order.
 
-    Once done, outcome is FINISHED, TIMED_OUT or BRIDGE_ERROR.
+    Once done, outcome is FINISHED, TIMED_OUT, STUCK or BRIDGE_ERROR.
     """
 
     def __init__(self, path_file, log=print, overrides=None, timeout=None):
@@ -138,6 +141,8 @@ class Autonomous:
         # (physics step to apply at, v_left, v_right, brake)
         self._pending = []
         self._applied = (0.0, 0.0, True)
+        # Where the robot last moved from: (step, x, y, heading).
+        self._still_since = None
         self._start_path(0)
 
     def start_pose(self):
@@ -175,8 +180,35 @@ class Autonomous:
                 self.done = True
                 self.outcome = TIMED_OUT
                 self._stop_drive()
+            elif self._stuck(x, y, heading):
+                self._end_metrics(result)
+                self._log_result(result)
+                self.log(
+                    f"Autonomous stopped: stuck, no movement for "
+                    f"{config.MPC_STUCK_TIME:g} s."
+                )
+                self.done = True
+                self.outcome = STUCK
+                self._stop_drive()
         self._step += 1
         return self._applied
+
+    def _stuck(self, x, y, heading):
+        """True once the robot hasn't moved or turned for
+        config.MPC_STUCK_TIME.
+        """
+        still = self._still_since
+        if still is not None:
+            _, x0, y0, heading0 = still
+            turn = math.degrees(abs(math.atan2(
+                math.sin(heading - heading0), math.cos(heading - heading0)
+            )))
+            if (math.hypot(x - x0, y - y0) <= config.MPC_STUCK_DISTANCE
+                    and turn <= config.MPC_STUCK_TURN):
+                limit = config.MPC_STUCK_TIME * config.PHYSICS_STEPS_PER_SECOND
+                return self._step - still[0] >= limit
+        self._still_since = (self._step, x, y, heading)
+        return False
 
     def _start_path(self, index):
         self.bridge.set_path(index)

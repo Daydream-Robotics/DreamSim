@@ -294,6 +294,12 @@ MPC_BATTERY_VOLTS = 12.0
 # no limit, but a robot stuck in the sim would otherwise run forever.
 MPC_PATH_TIMEOUT = 30.0
 
+# End a run as stuck once the robot hasn't moved more than MPC_STUCK_DISTANCE
+# (in) or turned more than MPC_STUCK_TURN (deg) for MPC_STUCK_TIME (s).
+MPC_STUCK_TIME = 5.0
+MPC_STUCK_DISTANCE = 0.5
+MPC_STUCK_TURN = 5.0
+
 # MPC tuning, sim only: parameters to use instead of robot-core's
 # constants.h, without rebuilding. Empty runs robot-core's values. The
 # tuning window (plugin/tuning) keeps its own overrides in

@@ -32,6 +32,50 @@ def _tpe(optuna, seed):
         return optuna.samplers.TPESampler(seed=seed, multivariate=True)
 
 
+def open_storage(storage_dir, name):
+    """The journal storage for study name (creating its file)."""
+    from optuna.storages import JournalStorage
+    from optuna.storages.journal import (
+        JournalFileBackend,
+        JournalFileOpenLock,
+    )
+
+    storage_dir.mkdir(parents=True, exist_ok=True)
+    journal = str(storage_dir / f"{name}.log")
+    # The open lock works everywhere; Optuna's default symlink lock needs
+    # symlink rights on Windows.
+    return JournalStorage(JournalFileBackend(
+        journal, lock_obj=JournalFileOpenLock(journal)
+    ))
+
+
+def best_trial(study):
+    """The best scored trial, feasible ones first (None if none)."""
+    scored = [t for t in study.trials if t.value is not None]
+    feasible = [t for t in scored if t.user_attrs.get("feasible", True)]
+    pool = feasible or scored
+    return min(pool, key=lambda t: t.value) if pool else None
+
+
+def load_best(storage_dir, name):
+    """(best trial or None, error message or None) of a saved study."""
+    if not (storage_dir / f"{name}.log").exists():
+        return None, f"No study called '{name}' in {storage_dir}."
+    try:
+        import optuna
+
+        optuna.logging.set_verbosity(optuna.logging.WARNING)
+        study = optuna.load_study(
+            study_name=name, storage=open_storage(storage_dir, name)
+        )
+    except Exception as error:  # noqa: BLE001 - shown in the window
+        return None, f"Couldn't open study '{name}': {error}"
+    trial = best_trial(study)
+    if trial is None:
+        return None, f"Study '{name}' has no scored trials yet."
+    return trial, None
+
+
 def make_sampler(optuna, name, seed):
     """An Optuna sampler by name, and a note if it had to fall back."""
     if name == "GP":
@@ -61,8 +105,10 @@ class StudyRunner:
     on_update() is called whenever the status changes; read status_lines.
     """
 
-    def __init__(self, on_update):
+    def __init__(self, on_update, on_finish=None):
         self.on_update = on_update
+        # on_finish(study) when a study stops for any reason.
+        self.on_finish = on_finish
         self.study = None
         self.running = False
         self.status_lines = ["No study running."]
@@ -97,22 +143,10 @@ class StudyRunner:
             )
         optuna.logging.set_verbosity(optuna.logging.WARNING)
 
-        storage_dir.mkdir(parents=True, exist_ok=True)
-        journal = str(storage_dir / f"{name}.log")
         try:
-            from optuna.storages import JournalStorage
-            from optuna.storages.journal import (
-                JournalFileBackend,
-                JournalFileOpenLock,
-            )
-
-            # The open lock works everywhere; Optuna's default symlink lock
-            # needs symlink rights on Windows.
-            storage = JournalStorage(JournalFileBackend(
-                journal, lock_obj=JournalFileOpenLock(journal)
-            ))
+            storage = open_storage(storage_dir, name)
         except Exception as error:  # noqa: BLE001 - shown in the window
-            return f"Couldn't open the study file {journal}: {error}"
+            return f"Couldn't open the study file for '{name}': {error}"
         sampler, note = make_sampler(optuna, sampler_name, seed)
         try:
             self.study = optuna.create_study(
@@ -239,6 +273,11 @@ class StudyRunner:
         self.running = False
         self._trial = None
         self._update(message)
+        if self.on_finish is not None and self.study is not None:
+            try:
+                self.on_finish(self.study)
+            except Exception as error:  # noqa: BLE001 - UI may be gone
+                carb.log_warn(f"[MPC tuning] on_finish failed: {error}")
 
     def _update(self, message):
         lines = [message]
@@ -252,8 +291,8 @@ class StudyRunner:
                 f"Study '{self.study.study_name}': {len(completed)} "
                 "scored trials."
             )
-            if completed:
-                best = min(completed, key=lambda t: t.value)
+            best = best_trial(self.study)
+            if best is not None:
                 feasible = best.user_attrs.get("feasible", True)
                 lines.append(
                     f"Best: trial {best.number}, score {best.value:.4g}"
