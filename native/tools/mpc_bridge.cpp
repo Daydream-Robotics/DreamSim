@@ -2,10 +2,12 @@
 // (scripts/Motion/mpc_bridge.py).
 //
 // Loads a JerryIO file with robot-core's own Path::buildAllPathsFromJerryIO and solves with
-// its MPC, so paths, reference generation, tuning and delay compensation all come from
-// robot-core. Only the follower loop is copied: the Nano's PathFollower::step talks to the
-// brain through SerialLink, so it can't be linked here. Keep mpc_bridge_step in sync with
-// jetson-nano/src/motion/pathFollower.cpp.
+// its MPC, so paths, reference generation (VelocityProfile), tuning and delay compensation all
+// come from robot-core. Only the follower loop is copied: the Nano's PathFollower::step talks to
+// the brain through SerialLink, so it can't be linked here. Keep mpc_bridge_set_path,
+// mpc_bridge_stop and mpc_bridge_step in sync with jetson-nano/src/motion/pathFollower.cpp.
+//
+// The bridge's API is left/right, so robot-core's RobotDrive must be a diff drive.
 //
 // Frames and units are robot-core's: JerryIO field frame (field-centre origin, +x forward,
 // +y left), inches, theta 0 along +y and pi/2 along +x, wheel speeds in rad/s at the wheel.
@@ -14,9 +16,10 @@
 // (mpc_bridge_set_params) and the last solve's constraints read back (mpc_bridge_constraints).
 // Neither changes robot-core: the real robot always uses constants.h.
 #include "config/constants.h"
+#include "config/robotDrive.hpp"
 #include "motion/control/mpc.hpp"
+#include "motion/control/velocityProfile.hpp"
 #include "motion/pathing/paths.hpp"
-#include "utils/mathHelpers.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -31,17 +34,23 @@
 #define BRIDGE_API extern "C"
 #endif
 
+static_assert(RobotDrive::MODE == kinematics::DriveMode::DIFF,
+              "the MPC bridge's API is left/right: robot-core's RobotDrive must be a diff drive");
+
 // mpc_bridge_step results
 enum BridgeStatus {
     BRIDGE_RUNNING = 0,
+    // the path is done; the drive keeps its last command (the next path continues from it)
     BRIDGE_FINISHED = 1,
     // still following, but the solve failed so the voltages are 0 V (robot-core's failsafe)
     BRIDGE_SOLVE_FAILED = 2,
     BRIDGE_ERROR = -1,
 };
 
-// The MPC parameters Python can override, in the order mpc_bridge_default_params and
-// mpc_bridge_set_params use. Keep in sync with PARAM_NAMES in scripts/Motion/mpc_bridge.py.
+// The values Python can override, in the order mpc_bridge_default_params and
+// mpc_bridge_set_params use: the MPC's parameters, its reference's limits, and the follower
+// loop's search and finish distances. Per-group values apply to both sides. Keep in sync with
+// PARAM_NAMES in scripts/Motion/mpc_bridge.py.
 enum ParamIndex {
     PARAM_MOTOR_A,
     PARAM_MOTOR_B,
@@ -58,11 +67,16 @@ enum ParamIndex {
     PARAM_X_FIELD_MAX,
     PARAM_Y_FIELD_MAX,
     PARAM_OMEGA_WHEEL_MAX,
+    PARAM_A_MAX,
+    PARAM_A_LAT_MAX,
+    PARAM_PATH_SEARCH_AHEAD,
+    PARAM_END_TOLERANCE,
     PARAM_COUNT,
 };
 
-// MPC keeps its last QP private. Naming a private member is allowed in an explicit template
-// instantiation, so this reads them without changing robot-core. Read-only, for debugging.
+// MPC keeps its last QP and its reference private. Naming a private member is allowed in an
+// explicit template instantiation, so this reaches them without changing robot-core: the
+// constraints are only read, and the reference is only rebuilt with overridden limits.
 template <typename Tag, typename Tag::type Member>
 struct PrivateAccess {
     friend typename Tag::type privateMember(Tag) { return Member; }
@@ -70,10 +84,10 @@ struct PrivateAccess {
 
 constexpr int CONTROL_HORIZON = static_cast<int>(MPC_CONTROL_HORIZON);
 constexpr int PREDICTION_HORIZON = static_cast<int>(MPC_PREDICTION_HORIZON);
-constexpr int INPUT_COUNT = 2 * CONTROL_HORIZON;
+constexpr int INPUT_COUNT = static_cast<int>(MPC::m_inputs) * CONTROL_HORIZON;
 // rows of G*U <= b in MPCController::assembleConstraints order: slew, voltage and battery
-// (2 * INPUT_COUNT rows each), then field position and wheel speed (4 * F rows each)
-constexpr int CONSTRAINT_ROWS = 6 * INPUT_COUNT + 8 * PREDICTION_HORIZON;
+// (2 * INPUT_COUNT rows each), then field position (4 * F) and wheel speed (2 * groups * F)
+constexpr int CONSTRAINT_ROWS = static_cast<int>(MPC::n_constr);
 
 struct SolverTag {
     using type = OSQPSolver* MPC::*;
@@ -91,24 +105,64 @@ template struct PrivateAccess<SolverTag, &MPC::m_solver>;
 template struct PrivateAccess<ConstraintMatrixTag, &MPC::m_G>;
 template struct PrivateAccess<ConstraintBoundTag, &MPC::m_b>;
 
+using Reference = MPCReference<RobotDrive, MPC_PREDICTION_HORIZON>;
+struct ReferenceTag {
+    using type = Reference MPC::*;
+    friend type privateMember(ReferenceTag);
+};
+struct ReferenceParamsTag {
+    using type = Reference::Params Reference::*;
+    friend type privateMember(ReferenceParamsTag);
+};
+template struct PrivateAccess<ReferenceTag, &MPC::m_reference>;
+template struct PrivateAccess<ReferenceParamsTag, &Reference::m_params>;
+
+// Everything the bridge runs with: constants.h's values unless overridden.
+struct Settings {
+    MPC::Params mpc;
+    double aMax = MPC_A_MAX;
+    double aLatMax = MPC_A_LAT_MAX;
+    double pathSearchAhead = PATH_SEARCH_AHEAD;
+    double endTolerance = END_TOLERANCE;
+};
+
+// A fresh MPC running settings. MPC builds its reference (and the reference its VelocityProfile)
+// from robot-core's a_max and a_lat_max, so the reference is rebuilt with the bridge's.
+static std::unique_ptr<MPC> makeMpc(const Settings& settings) {
+    auto mpc = std::make_unique<MPC>(settings.mpc);
+    Reference& reference = (*mpc).*privateMember(ReferenceTag{});
+    Reference::Params params = reference.*privateMember(ReferenceParamsTag{});
+    // untouched unless overridden, so robot-core's values run robot-core's own reference
+    if (params.a_max != settings.aMax || params.a_lat_max != settings.aLatMax) {
+        params.a_max = settings.aMax;
+        params.a_lat_max = settings.aLatMax;
+        reference = Reference(params);
+    }
+    return mpc;
+}
+
 struct Bridge {
     std::vector<ALS_Path> paths;
     std::vector<PathFlag> flags;
     Pose startPose{0.0, 0.0, 0.0};
 
-    MPC::Params params;
-    std::unique_ptr<MPC> mpc = std::make_unique<MPC>(params);
+    Settings settings;
+    std::unique_ptr<MPC> mpc = makeMpc(settings);
     const ALS_Path* path = nullptr;
     PathFlag flag = PathFlag::FORWARDS;
     std::size_t currentSampleIdx = 0;
     bool finished = true;
+    // PathFollower's m_driveStopped: the next set_path resets fully instead of continuing from
+    // the last command
+    bool driveStopped = true;
     // the last mpc_bridge_step solved, so its constraints can be read
     bool solved = false;
 };
 
-static void paramsToArray(const MPC::Params& p, double* values) {
-    values[PARAM_MOTOR_A] = p.a;
-    values[PARAM_MOTOR_B] = p.b;
+static void settingsToArray(const Settings& settings, double* values) {
+    const MPC::Params& p = settings.mpc;
+    values[PARAM_MOTOR_A] = p.a[0];
+    values[PARAM_MOTOR_B] = p.b[0];
     values[PARAM_P_X] = p.p_x;
     values[PARAM_P_Y] = p.p_y;
     values[PARAM_P_THETA] = p.p_theta;
@@ -117,16 +171,21 @@ static void paramsToArray(const MPC::Params& p, double* values) {
     values[PARAM_Q_FINAL_MULT] = p.q_final_multiplier;
     values[PARAM_P_FINAL_MULT] = p.p_final_multiplier;
     values[PARAM_V_MAX] = p.V_max;
-    values[PARAM_DELTA_U_MAX] = p.delta_u_max;
-    values[PARAM_DELTA_U_MIN] = p.delta_u_min;
+    values[PARAM_DELTA_U_MAX] = p.delta_u_max[0];
+    values[PARAM_DELTA_U_MIN] = p.delta_u_min[0];
     values[PARAM_X_FIELD_MAX] = p.x_field_max;
     values[PARAM_Y_FIELD_MAX] = p.y_field_max;
-    values[PARAM_OMEGA_WHEEL_MAX] = p.omega_motor_max;
+    values[PARAM_OMEGA_WHEEL_MAX] = p.omega_motor_max[0];
+    values[PARAM_A_MAX] = settings.aMax;
+    values[PARAM_A_LAT_MAX] = settings.aLatMax;
+    values[PARAM_PATH_SEARCH_AHEAD] = settings.pathSearchAhead;
+    values[PARAM_END_TOLERANCE] = settings.endTolerance;
 }
 
-static void arrayToParams(const double* values, MPC::Params& p) {
-    p.a = values[PARAM_MOTOR_A];
-    p.b = values[PARAM_MOTOR_B];
+static void arrayToSettings(const double* values, Settings& settings) {
+    MPC::Params& p = settings.mpc;
+    p.a.fill(values[PARAM_MOTOR_A]);
+    p.b.fill(values[PARAM_MOTOR_B]);
     p.p_x = values[PARAM_P_X];
     p.p_y = values[PARAM_P_Y];
     p.p_theta = values[PARAM_P_THETA];
@@ -135,20 +194,24 @@ static void arrayToParams(const double* values, MPC::Params& p) {
     p.q_final_multiplier = values[PARAM_Q_FINAL_MULT];
     p.p_final_multiplier = values[PARAM_P_FINAL_MULT];
     p.V_max = values[PARAM_V_MAX];
-    p.delta_u_max = values[PARAM_DELTA_U_MAX];
-    p.delta_u_min = values[PARAM_DELTA_U_MIN];
+    p.delta_u_max.fill(values[PARAM_DELTA_U_MAX]);
+    p.delta_u_min.fill(values[PARAM_DELTA_U_MIN]);
     p.x_field_max = values[PARAM_X_FIELD_MAX];
     p.y_field_max = values[PARAM_Y_FIELD_MAX];
-    p.omega_motor_max = values[PARAM_OMEGA_WHEEL_MAX];
+    p.omega_motor_max.fill(values[PARAM_OMEGA_WHEEL_MAX]);
+    settings.aMax = values[PARAM_A_MAX];
+    settings.aLatMax = values[PARAM_A_LAT_MAX];
+    settings.pathSearchAhead = values[PARAM_PATH_SEARCH_AHEAD];
+    settings.endTolerance = values[PARAM_END_TOLERANCE];
 }
 
-// Writes robot-core's MPC parameters from constants.h (PARAM_COUNT values, ParamIndex order).
+// Writes the values this build has from constants.h (PARAM_COUNT values, ParamIndex order).
 // Returns the number written, or -1 if capacity is too small.
 BRIDGE_API int mpc_bridge_default_params(double* values, int capacity) {
     if (capacity < PARAM_COUNT) {
         return BRIDGE_ERROR;
     }
-    paramsToArray(MPC::Params(), values);
+    settingsToArray(Settings(), values);
     return PARAM_COUNT;
 }
 
@@ -209,74 +272,26 @@ BRIDGE_API int mpc_bridge_samples(const Bridge* bridge, int index, double* x, do
     return count;
 }
 
-// Curvature speed cap at arc length sq. Copy of capAt in robot-core's
-// jetson-nano/src/motion/control/mpcReference.cpp: keep in sync.
-static double referenceCapAt(const ALS_Path& path, double sq, double sEnd, double vStraightMax) {
-    InterpSample a = path.sampleAtArcLength(sq);
-    InterpSample b = path.sampleAtArcLength(std::min(sq + 3.0, sEnd));
-    double ds = std::max(1e-3, b.s - a.s);
-    double kappa = std::abs(utils::wrapAngle(b.theta - a.theta)) / ds;
-    double outerWheelCap = vStraightMax / (1.0 + kappa * TRACK_WIDTH / 2.0);
-    double lateralCap = std::sqrt(MPC_A_LAT_MAX / std::max(kappa, 1e-6));
-    return std::min(outerWheelCap, lateralCap);
-}
-
-// Braking-aware cap. Copy of brakingCapAt in mpcReference.cpp: keep in sync.
-static double referenceBrakingCapAt(const ALS_Path& path, double sq, double vNow, double sEnd, double vStraightMax) {
-    double cap = referenceCapAt(path, sq, sEnd, vStraightMax);
-    double brakeDist = (vNow * vNow) / (2.0 * MPC_A_MAX) + 2.0;
-    for (double d = 2.0; d <= brakeDist; d += 2.0) {
-        double sAhead = sq + d;
-        if (sAhead >= sEnd) {
-            break;
-        }
-        double c = referenceCapAt(path, sAhead, sEnd, vStraightMax);
-        cap = std::min(cap, std::sqrt(c * c + 2.0 * MPC_A_MAX * d));
-    }
-    double dEnd = std::max(0.0, sEnd - sq);
-    return std::min(cap, std::sqrt(2.0 * MPC_A_MAX * dEnd));
-}
-
-// The speed (in/s) robot-core's MPC reference targets at each of a path's spline samples:
-// its speed profile stepped along the whole path from rest at the MPC period, as if the robot
-// tracked it perfectly (same steps as MPCReference::build). Writes up to capacity values.
-// Returns the number written, or -1 for a bad index.
+// The speed (in/s) robot-core's reference plans at each of a path's spline samples: its own
+// VelocityProfile, built as the reference builds it for a robot starting the path from rest, with
+// the bridge's (maybe overridden) motor model and limits. Writes up to capacity values. Returns
+// the number written, or -1 for a bad index.
 BRIDGE_API int mpc_bridge_reference_speeds(const Bridge* bridge, int index, double* speeds, int capacity) {
     if (index < 0 || index >= static_cast<int>(bridge->paths.size())) {
         return BRIDGE_ERROR;
     }
     const ALS_Path& path = bridge->paths[index];
-    const std::vector<Sample>& samples = path.getSamples();
-    const double sEnd = samples.back().s;
-    const double h = MPC_SAMPLE_PERIOD;
-    const double r = DRIVE_WHEEL_DIAMETER_INCHES / 2.0;
-    // MPC builds its reference from its own motor model, so use the bridge's (maybe overridden)
-    const double vStraightMax = 0.9 * (bridge->params.b / bridge->params.a) * 12.0 * r;
-
-    // (arc length, speed from there) at each reference step
-    std::vector<std::pair<double, double>> profile;
-    double s = 0.0;
-    double v = MPC_V_REF_MIN;
-    while (profile.size() < 1000000) {
-        double vFloor = (sEnd - s < 6.0) ? 1.0 : MPC_V_REF_MIN;
-        double vCap = referenceBrakingCapAt(path, s, v, sEnd, vStraightMax);
-        double vTarget = std::min(vCap, v + MPC_A_MAX * h);
-        v = std::max({vTarget, v - MPC_A_MAX * h, vFloor});
-        profile.emplace_back(s, v);
-        s += v * h;
-        if (s >= sEnd) {
-            break;
-        }
+    const Settings& settings = bridge->settings;
+    VelocityProfile<RobotDrive> profile(VelocityProfile<RobotDrive>::Limits{
+        settings.mpc.geom, settings.mpc.a, settings.mpc.b, settings.aMax, settings.aLatMax});
+    profile.build(path, bridge->flags[index] == PathFlag::REVERSE, HeadingMode::TANGENT, 0.0, 0.0);
+    if (!profile.valid()) {
+        return BRIDGE_ERROR;
     }
-
-    // read the profile at each sample's arc length
+    const std::vector<Sample>& samples = path.getSamples();
     const int count = std::min(capacity, static_cast<int>(samples.size()));
-    std::size_t step = 0;
     for (int i = 0; i < count; i++) {
-        while (step + 1 < profile.size() && profile[step + 1].first <= samples[i].s) {
-            step++;
-        }
-        speeds[i] = profile[step].second;
+        speeds[i] = profile.vAt(profile.timeAtS(samples[i].s));
     }
     return count;
 }
@@ -294,14 +309,34 @@ BRIDGE_API int mpc_bridge_closest_point(const Bridge* bridge, double* x, double*
     return 0;
 }
 
-// Replaces the MPC's parameters with values (PARAM_COUNT of them, ParamIndex order), building a
+// The path at the point the follower last matched the robot to, for scoring runs: the path's
+// heading there (rad, Pose convention), its signed curvature (1/in), how far along the path that
+// point is (0 to 1), and whether the path is driven in reverse (then the robot faces the path
+// heading + pi). Returns 0, or -1 with no path.
+BRIDGE_API int mpc_bridge_tracking(const Bridge* bridge, double* heading, double* curvature,
+                                   double* progress, int* reversed) {
+    if (!bridge->path || bridge->path->getSamples().empty()) {
+        return BRIDGE_ERROR;
+    }
+    const std::vector<Sample>& samples = bridge->path->getSamples();
+    const Sample& closest = samples[std::min(bridge->currentSampleIdx, samples.size() - 1)];
+    const double length = bridge->path->getTotalLength();
+    *heading = closest.heading;
+    *curvature = closest.curvature;
+    *progress = length > 0.0 ? std::clamp(closest.s / length, 0.0, 1.0) : 1.0;
+    *reversed = bridge->flag == PathFlag::REVERSE ? 1 : 0;
+    return 0;
+}
+
+// Replaces the bridge's settings with values (PARAM_COUNT of them, ParamIndex order), building a
 // fresh MPC. Call before mpc_bridge_set_path. Returns 0, or -1 for a wrong count.
 BRIDGE_API int mpc_bridge_set_params(Bridge* bridge, const double* values, int count) {
     if (count != PARAM_COUNT) {
         return BRIDGE_ERROR;
     }
-    arrayToParams(values, bridge->params);
-    bridge->mpc = std::make_unique<MPC>(bridge->params);
+    arrayToSettings(values, bridge->settings);
+    bridge->mpc = makeMpc(bridge->settings);
+    bridge->driveStopped = true;
     bridge->solved = false;
     return 0;
 }
@@ -339,7 +374,9 @@ BRIDGE_API int mpc_bridge_constraints(const Bridge* bridge, double* lhs, double*
     return CONSTRAINT_ROWS;
 }
 
-// Starts following a path (PathFollower::setPath). Returns 0, or -1 for a bad index.
+// Starts following a path (PathFollower::setPath): a full reset if the drive is stopped,
+// otherwise the MPC continues from the command the drive is still applying. Returns 0, or -1
+// for a bad index.
 BRIDGE_API int mpc_bridge_set_path(Bridge* bridge, int index) {
     if (index < 0 || index >= static_cast<int>(bridge->paths.size())) {
         return BRIDGE_ERROR;
@@ -349,14 +386,25 @@ BRIDGE_API int mpc_bridge_set_path(Bridge* bridge, int index) {
     bridge->currentSampleIdx = 0;
     bridge->finished = false;
     bridge->solved = false;
-    bridge->mpc->reset();
+    if (bridge->driveStopped) {
+        bridge->mpc->reset();
+    }
+    else {
+        bridge->mpc->startPath();
+    }
     return 0;
+}
+
+// The caller stopped the drive (PathFollower::stop): the next set_path resets fully.
+BRIDGE_API void mpc_bridge_stop(Bridge* bridge) {
+    bridge->driveStopped = true;
 }
 
 // One control step (PathFollower::step). Writes the drive voltages (V), the distance left
 // along the path (in), and how far the measured pose is from the closest path sample (in).
-// Returns BRIDGE_RUNNING, BRIDGE_SOLVE_FAILED (0 V this step), BRIDGE_FINISHED (stop the
-// drive) or BRIDGE_ERROR (no path set).
+// Returns BRIDGE_RUNNING, BRIDGE_SOLVE_FAILED (0 V this step), BRIDGE_FINISHED (path done; like
+// robot-core, the drive isn't stopped, so the next path continues from the last command) or
+// BRIDGE_ERROR (no path set).
 //
 // omegaLeft/omegaRight are the measured wheel speeds and age is how old they are (s). The MPC
 // predicts the robot forward by that age plus MPC_COMMAND_DELAY, so the caller must apply the
@@ -378,13 +426,17 @@ BRIDGE_API int mpc_bridge_step(Bridge* bridge, double x, double y, double theta,
         return BRIDGE_FINISHED;
     }
 
-    DriveState drive{omegaLeft, omegaRight, batteryVolts, age};
+    DriveState drive;
+    drive.omega[0] = omegaLeft;
+    drive.omega[1] = omegaRight;
+    drive.batteryVolts = batteryVolts;
+    drive.age = age;
     Pose currentPose{x, y, theta};
     bridge->mpc->predict(currentPose, drive);
 
     // only search a short way ahead
     const std::vector<Sample>& samples = path.getSamples();
-    const double searchLimit = samples[std::min(bridge->currentSampleIdx, samples.size() - 1)].s + PATH_SEARCH_AHEAD;
+    const double searchLimit = samples[std::min(bridge->currentSampleIdx, samples.size() - 1)].s + bridge->settings.pathSearchAhead;
     std::size_t searchEnd = bridge->currentSampleIdx;
     while (searchEnd < samples.size() && samples[searchEnd].s <= searchLimit) {
         searchEnd++;
@@ -400,21 +452,23 @@ BRIDGE_API int mpc_bridge_step(Bridge* bridge, double x, double y, double theta,
     const Sample& closest = samples[bridge->currentSampleIdx];
     *distanceLeft = path.getTotalLength() - closest.s;
     *offPath = std::hypot(x - closest.x, y - closest.y);
-    if (*distanceLeft < END_TOLERANCE) {
+    if (*distanceLeft < bridge->settings.endTolerance) {
         bridge->finished = true;
         return BRIDGE_FINISHED;
     }
 
-    // compute returns mV in voltage mode, and 0 V after a failed solve
-    WheelVelocities out = bridge->mpc->compute(currentPose, drive, path, bridge->currentSampleIdx, bridge->flag);
-    if (out.input != ControlMode::INPUT_VOLTAGE) {
+    // compute returns mV per group in voltage mode, and 0 V after a failed solve
+    const DriveCommand command = bridge->mpc->compute(currentPose, drive, path, bridge->currentSampleIdx, bridge->flag);
+    if (command.input != ControlMode::INPUT_VOLTAGE) {
         std::fprintf(stderr, "[MPC bridge] controller returned velocities, expected voltages\n");
         return BRIDGE_ERROR;
     }
-    *vLeft = out.left / 1000.0;
-    *vRight = out.right / 1000.0;
+    // the drive is running a command again
+    bridge->driveStopped = false;
+    *vLeft = command.value[0] / 1000.0;
+    *vRight = command.value[1] / 1000.0;
     // a failed solve returns exactly 0 V on both sides; a real solve practically never does
-    if (out.left == 0.0 && out.right == 0.0) {
+    if (command.value[0] == 0.0 && command.value[1] == 0.0) {
         return BRIDGE_SOLVE_FAILED;
     }
     bridge->solved = true;

@@ -441,3 +441,13 @@ output_latest.txt
 # MPC constraint logs (scripts/Motion/mpc_constraints.py), overwritten each run
 mpc_constraints_latest.csv
 mpc_constraint_rows_latest.csv
+
+# Tuning window overrides of constants.h (plugin/tuning)
+tuning_overrides.json
+
+# Tuning window objective (plugin/tuning)
+tuning_objective.json
+
+# Tuning suite search space and Optuna studies (plugin/tuning)
+tuning_search_space.json
+tuning_studies/

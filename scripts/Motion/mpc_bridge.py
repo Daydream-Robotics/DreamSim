@@ -28,10 +28,11 @@ ERROR = -1
 _double_p = ctypes.POINTER(ctypes.c_double)
 _int_p = ctypes.POINTER(ctypes.c_int)
 
-# The MPC parameters that can be overridden at runtime, in the bridge's
-# order (ParamIndex in native/tools/mpc_bridge.cpp: keep in sync). Each is
-# robot-core's constant of the same name in upper case with MPC_ in front,
-# e.g. q_u is MPC_Q_U.
+# The values that can be overridden at runtime, in the bridge's order
+# (ParamIndex in native/tools/mpc_bridge.cpp: keep in sync). Each is
+# robot-core's constant of the same name in upper case, with MPC_ in front
+# for all but the last two: q_u is MPC_Q_U, end_tolerance is END_TOLERANCE.
+# tunable_constants.py maps them to constants.h names.
 PARAM_NAMES = (
     "motor_a",
     "motor_b",
@@ -48,6 +49,10 @@ PARAM_NAMES = (
     "x_field_max",
     "y_field_max",
     "omega_wheel_max",
+    "a_max",
+    "a_lat_max",
+    "path_search_ahead",
+    "end_tolerance",
 )
 
 
@@ -96,6 +101,10 @@ def _load_library():
                                                 ctypes.c_int]
     )
     library.mpc_bridge_constraints.restype = ctypes.c_int
+    library.mpc_bridge_tracking.argtypes = (
+        [ctypes.c_void_p] + [_double_p] * 3 + [_int_p]
+    )
+    library.mpc_bridge_tracking.restype = ctypes.c_int
     library.mpc_bridge_create.argtypes = [ctypes.c_char_p]
     library.mpc_bridge_create.restype = ctypes.c_void_p
     library.mpc_bridge_destroy.argtypes = [ctypes.c_void_p]
@@ -122,6 +131,8 @@ def _load_library():
     library.mpc_bridge_closest_point.restype = ctypes.c_int
     library.mpc_bridge_set_path.argtypes = [ctypes.c_void_p, ctypes.c_int]
     library.mpc_bridge_set_path.restype = ctypes.c_int
+    library.mpc_bridge_stop.argtypes = [ctypes.c_void_p]
+    library.mpc_bridge_stop.restype = None
     library.mpc_bridge_step.argtypes = (
         [ctypes.c_void_p] + [ctypes.c_double] * 7 + [_double_p] * 4
     )
@@ -270,10 +281,34 @@ class MpcBridge:
             return None
         return list(lhs), list(rhs), list(dual), list(inputs)
 
+    def tracking(self):
+        """The path at the point the follower last matched the robot to:
+        (heading rad, curvature 1/in, progress 0-1, reversed bool), or None
+        with no path. heading uses robot-core's convention; on a reversed
+        path the robot faces heading + pi.
+        """
+        heading, curvature = ctypes.c_double(), ctypes.c_double()
+        progress, reversed_ = ctypes.c_double(), ctypes.c_int()
+        status = self._library.mpc_bridge_tracking(
+            self._handle, ctypes.byref(heading), ctypes.byref(curvature),
+            ctypes.byref(progress), ctypes.byref(reversed_),
+        )
+        if status != 0:
+            return None
+        return (heading.value, curvature.value, progress.value,
+                bool(reversed_.value))
+
     def set_path(self, index):
-        """Start following path index (0-based)."""
+        """Start following path index (0-based). Like robot-core, the MPC
+        continues from the last command unless stop() was called (or no
+        path ran yet), so chained paths don't restart from 0 V.
+        """
         if self._library.mpc_bridge_set_path(self._handle, index) != 0:
             raise IndexError(f"No path {index} (have {self.path_count})")
+
+    def stop(self):
+        """The drive was stopped: the next set_path starts from rest."""
+        self._library.mpc_bridge_stop(self._handle)
 
     def step(self, x, y, theta, omega_left, omega_right, battery_volts=12.0,
              age=0.0):
