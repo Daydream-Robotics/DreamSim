@@ -54,6 +54,27 @@ which the optimizer will use too. `on_done` gets an
 `autonomous.TrialResult`, always on a later app update, never inside a
 physics step.
 
+## Studies (Optuna)
+
+Optuna (and `cmaes`) are installed into Isaac Sim's Python by
+`config/extension.toml` the first time the extension loads, which needs
+internet access.
+
+- **Search space:** which tunable constants a study varies, between low and
+  high, on a log or linear scale. Defaults are centred on the built value
+  (weights on a log scale); the follower distances are off by default since
+  they can game the finish check. Saved to `tuning_search_space.json`
+  (gitignored).
+- **Study:** runs trials back to back with the Trial section's path and
+  timeout, each scored by the Objective (lower is better). Searched values
+  go on top of the window's overrides. Samplers: TPE (default), GP (needs
+  torch and scipy, otherwise falls back to TPE), CMA-ES, Random. Each study
+  is a SQLite file in `tuning_studies/` (gitignored); starting a study with
+  an existing name continues it. A new study's first trial is the built
+  values, as a reference. Stop cancels the running trial without scoring
+  it; a trial stopped from outside (keyboard, timeline, reload) also stops
+  the study.
+
 ## Metrics and objective
 
 Every trial records the metrics in `scripts/Motion/trial_metrics.py`: RMS,

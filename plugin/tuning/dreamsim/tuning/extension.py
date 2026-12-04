@@ -21,6 +21,8 @@ from omni.kit.menu.utils import (
 )
 
 from . import constants_file
+from . import search_space
+from . import study
 
 WINDOW_TITLE = "MPC Tuning"
 MENU_GROUP = "DreamSim"
@@ -47,6 +49,8 @@ CONSTANTS_HEADER = ROBOT_CORE / "shared" / "include" / "config" / "constants.h"
 # TUNING_OBJECTIVE_FILE.
 OVERRIDES_FILE = REPO_ROOT / "tuning_overrides.json"
 OBJECTIVE_FILE = REPO_ROOT / "tuning_objective.json"
+SEARCH_SPACE_FILE = REPO_ROOT / "tuning_search_space.json"
+STUDIES_DIR = REPO_ROOT / "tuning_studies"
 
 
 def _add_motion_path():
@@ -95,6 +99,7 @@ class TuningExtension(omni.ext.IExt):
         # A weak proxy so the menu doesn't keep the extension alive after
         # it's disabled or hot-reloaded.
         proxy = weakref.proxy(self)
+        self._study = study.StudyRunner(lambda: proxy._show_study())
         self._menu_items = [
             MenuItemDescription(
                 name=MENU_GROUP,
@@ -110,6 +115,7 @@ class TuningExtension(omni.ext.IExt):
         carb.log_info(f"[{ext_id}] DreamSim MPC Tuning loaded")
 
     def on_shutdown(self):
+        self._study.stop()
         remove_menu_items(self._menu_items, "Window")
         self._menu_items = []
         if self._window is not None:
@@ -164,6 +170,15 @@ class TuningExtension(omni.ext.IExt):
                         self._objective_frame = ui.Frame(
                             height=0, build_fn=self._build_objective
                         )
+                    with ui.CollapsableFrame(
+                        "Search space", height=0, collapsed=True
+                    ):
+                        # Rebuilt on Reset.
+                        self._space_frame = ui.Frame(
+                            height=0, build_fn=self._build_search_space
+                        )
+                    with ui.CollapsableFrame("Study", height=0):
+                        self._build_study()
                     with ui.HStack(height=24, spacing=6):
                         ui.Label("constants.h", style={"font_size": 16})
                         ui.Button(
@@ -241,7 +256,186 @@ class TuningExtension(omni.ext.IExt):
         self._controller_label.style = {"color": GOOD}
         return controller
 
+    def _trial_settings(self):
+        """(path file or None, timeout or None) from the Trial section."""
+        path = self._trial_path.as_string.strip() or None
+        if path is not None and not Path(path).is_absolute():
+            path = str(REPO_ROOT / path)
+        return path, self._trial_timeout.as_float or None
+
+    def _baseline(self):
+        """{tunable constant: value the bridge was built with}."""
+        tunable, bridge = _motion_modules()
+        built = bridge.default_params()
+        return {
+            name: built[tunable.binding(name).param]
+            for name in tunable.tunable_names()
+        }
+
+    def _build_search_space(self):
+        """Which tunable constants a study varies, and their ranges. Saved
+        on every change.
+        """
+        try:
+            self._space = search_space.load(
+                SEARCH_SPACE_FILE, self._baseline()
+            )
+        except Exception as error:  # noqa: BLE001 - shown in the window
+            ui.Label(
+                f"Couldn't load the search space: {error}",
+                style={"color": ERROR}, word_wrap=True,
+            )
+            return
+        baseline = self._baseline()
+        proxy = weakref.proxy(self)
+
+        def save(*_):
+            proxy._save_search_space()
+
+        with ui.VStack(spacing=3, height=0):
+            ui.Label(
+                "Ticked constants are searched between low and high. Log "
+                "scale searches evenly in ratio (for weights). Ranges "
+                "default around the built value.",
+                word_wrap=True, style={"color": MUTED},
+            )
+            with ui.HStack(height=18, spacing=8):
+                ui.Spacer(width=18)
+                ui.Label("Constant", width=170, style={"color": MUTED})
+                ui.Label("Low", width=70, style={"color": MUTED})
+                ui.Label("High", width=70, style={"color": MUTED})
+                ui.Label("Log", width=30, style={"color": MUTED})
+                ui.Label("Built", style={"color": MUTED})
+            for name, entry in self._space.items():
+                with ui.HStack(height=20, spacing=8):
+                    self._bound_check(entry, "enabled", save)
+                    problem = search_space.problem(entry)
+                    ui.Label(
+                        name, width=170,
+                        style={"color": ERROR} if problem else {},
+                        tooltip=problem or name,
+                    )
+                    self._bound_float(entry, "low", save, width=70)
+                    self._bound_float(entry, "high", save, width=70)
+                    with ui.HStack(width=30):
+                        self._bound_check(entry, "log", save)
+                    ui.Label(f"{baseline[name]:g}", style={"color": MUTED})
+            ui.Button(
+                "Reset to defaults", width=140, height=22,
+                clicked_fn=self._reset_search_space,
+            )
+
+    def _save_search_space(self):
+        try:
+            search_space.save(SEARCH_SPACE_FILE, self._space)
+        except OSError as error:
+            carb.log_error(f"Couldn't save the search space: {error}")
+
+    def _reset_search_space(self):
+        if SEARCH_SPACE_FILE.exists():
+            SEARCH_SPACE_FILE.unlink()
+        self._space_frame.rebuild()
+
+    def _build_study(self):
+        """Run an Optuna study: trials back to back in this sim."""
+        self._study_name = ui.SimpleStringModel("mpc")
+        self._study_trials = ui.SimpleIntModel(50)
+        self._study_seed = ui.SimpleIntModel(0)
+        with ui.VStack(spacing=4, height=0):
+            ui.Label(
+                "Runs trials back to back with the Trial section's path and "
+                "timeout, scored by the Objective, searching the Search "
+                "space on top of the overrides below. Saved in "
+                "tuning_studies/: the same name continues a study.",
+                word_wrap=True, style={"color": MUTED},
+            )
+            with ui.HStack(height=20, spacing=6):
+                ui.Label("Study name", width=90)
+                ui.StringField(model=self._study_name)
+            with ui.HStack(height=20, spacing=6):
+                ui.Label("Sampler", width=90)
+                self._study_sampler = ui.ComboBox(0, *study.SAMPLERS)
+            with ui.HStack(height=20, spacing=6):
+                ui.Label("Trials", width=90)
+                ui.IntField(
+                    model=self._study_trials, width=80,
+                    tooltip="Trials to run this session",
+                )
+                ui.Label("Seed", width=40)
+                ui.IntField(
+                    model=self._study_seed, width=80,
+                    tooltip="0 = random",
+                )
+            with ui.HStack(height=24, spacing=6):
+                ui.Button(
+                    "Start", width=100, clicked_fn=self._start_study,
+                    tooltip="Start or continue the study",
+                )
+                ui.Button(
+                    "Stop", width=80, clicked_fn=self._study.stop,
+                    tooltip="Stop; the running trial isn't scored",
+                )
+            self._study_label = ui.Label(
+                "\n".join(self._study.status_lines), word_wrap=True,
+                style={"color": MUTED},
+            )
+
+    def _start_study(self):
+        controller = self._update_controller_label()
+        if controller is None:
+            self._show_study_error("Load the drive controller first.")
+            return
+        if self._trial_running:
+            self._show_study_error("Wait for the manual trial to finish.")
+            return
+        name = self._study_name.as_string.strip()
+        if not name or any(c in name for c in '\\/:*?"<>|'):
+            self._show_study_error("Give the study a plain file name.")
+            return
+        if not hasattr(self, "_space"):
+            self._space = search_space.load(
+                SEARCH_SPACE_FILE, self._baseline()
+            )
+        sampler_index = (
+            self._study_sampler.model.get_item_value_model().as_int
+        )
+        path, timeout = self._trial_settings()
+        tunable, _ = _motion_modules()
+        metrics = _metrics_module()
+        error = self._study.start(
+            name=name,
+            storage_dir=STUDIES_DIR,
+            sampler_name=study.SAMPLERS[sampler_index],
+            n_trials=max(1, self._study_trials.as_int),
+            seed=self._study_seed.as_int or None,
+            space=self._space,
+            baseline=self._baseline(),
+            get_controller=_controller,
+            path_file=path,
+            timeout=timeout,
+            load_objective=lambda: metrics.load_objective(OBJECTIVE_FILE),
+            metrics=metrics,
+            tunable=tunable,
+        )
+        if error:
+            self._show_study_error(error)
+
+    def _show_study(self):
+        if getattr(self, "_study_label", None) is None:
+            return
+        self._study_label.text = "\n".join(self._study.status_lines)
+        self._study_label.style = {
+            "color": GOOD if self._study.running else MUTED
+        }
+
+    def _show_study_error(self, text):
+        self._study_label.text = text
+        self._study_label.style = {"color": ERROR}
+
     def _run_trial(self):
+        if self._study.running:
+            self._show_trial("A study is running; stop it first.", ERROR)
+            return
         controller = self._update_controller_label()
         if controller is None:
             return

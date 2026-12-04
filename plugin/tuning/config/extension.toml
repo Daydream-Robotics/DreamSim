@@ -13,3 +13,9 @@ readme = "docs/README.md"
 
 [[python.module]]
 name = "dreamsim.tuning"
+
+# Installed into Isaac Sim's Python when the extension loads (needs internet
+# the first time). cmaes is for the CMA-ES sampler.
+[python.pipapi]
+requirements = ["optuna==4.2.1", "cmaes==0.11.1"]
+use_online_index = true

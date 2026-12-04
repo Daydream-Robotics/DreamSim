@@ -447,3 +447,7 @@ tuning_overrides.json
 
 # Tuning window objective (plugin/tuning)
 tuning_objective.json
+
+# Tuning suite search space and Optuna studies (plugin/tuning)
+tuning_search_space.json
+tuning_studies/
