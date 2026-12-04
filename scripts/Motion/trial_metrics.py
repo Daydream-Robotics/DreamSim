@@ -123,6 +123,9 @@ class PathMetrics:
 
     def physics_step(self, sideways_speed):
         """One physics step's sideways speed (in/s)."""
+        # Plain float: Isaac Sim's numpy float32 doesn't survive JSON (the
+        # Optuna study file).
+        sideways_speed = float(sideways_speed)
         self.slip_steps += 1
         self.slip_squares += sideways_speed * sideways_speed
         self.max_slip = max(self.max_slip, abs(sideways_speed))

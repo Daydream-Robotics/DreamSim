@@ -590,7 +590,7 @@ class DriveController:
             model.heading_from_yaw(yaw),
             omega_left,
             omega_right,
-            sideways_speed=sideways_speed / config.INCH,
+            sideways_speed=float(sideways_speed / config.INCH),
         )
         self.set_voltages(v_left, v_right, brake=brake)
         if config.SHOW_CLOSEST_POINT:

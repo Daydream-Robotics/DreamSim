@@ -7,9 +7,11 @@ better). The next trial starts from that callback, which run_trial always
 delivers on an app update, so the study runs inside Isaac Sim's normal loop
 and the UI stays responsive.
 
-Studies are saved to SQLite (tuning_studies/<name>.db in the repo root), so
-a study with the same name continues where it stopped. A new study's first
-trial is the built (robot-core) values, as a reference.
+Studies are saved as Optuna journal files (tuning_studies/<name>.log in the
+repo root), so a study with the same name continues where it stopped. Not
+SQLite: that goes through SQLAlchemy and alembic, and Isaac Sim bundles an
+old SQLAlchemy (1.4) that the alembic Optuna installs can't use. A new
+study's first trial is the built (robot-core) values, as a reference.
 
 Optuna is installed into Isaac Sim's Python by extension.toml
 ([python.pipapi]).
@@ -96,7 +98,21 @@ class StudyRunner:
         optuna.logging.set_verbosity(optuna.logging.WARNING)
 
         storage_dir.mkdir(parents=True, exist_ok=True)
-        storage = f"sqlite:///{(storage_dir / f'{name}.db').as_posix()}"
+        journal = str(storage_dir / f"{name}.log")
+        try:
+            from optuna.storages import JournalStorage
+            from optuna.storages.journal import (
+                JournalFileBackend,
+                JournalFileOpenLock,
+            )
+
+            # The open lock works everywhere; Optuna's default symlink lock
+            # needs symlink rights on Windows.
+            storage = JournalStorage(JournalFileBackend(
+                journal, lock_obj=JournalFileOpenLock(journal)
+            ))
+        except Exception as error:  # noqa: BLE001 - shown in the window
+            return f"Couldn't open the study file {journal}: {error}"
         sampler, note = make_sampler(optuna, sampler_name, seed)
         try:
             self.study = optuna.create_study(
@@ -180,18 +196,30 @@ class StudyRunner:
             self._finish(reason)
             return
 
-        values, outcome = self._metrics.compute(
-            result.results, result.path_count, result.finished
-        )
-        score = self._metrics.score(values, outcome, self._load_objective())
-        trial, self._trial = self._trial, None
-        for key, value in values.items():
-            trial.set_user_attr(key, value)
-        trial.set_user_attr("status", result.status)
-        trial.set_user_attr("progress", outcome["progress"])
-        trial.set_user_attr("feasible", score.feasible)
-        trial.set_user_attr("violations", score.violations)
-        self.study.tell(trial, score.total)
+        try:
+            values, outcome = self._metrics.compute(
+                result.results, result.path_count, result.finished
+            )
+            score = self._metrics.score(
+                values, outcome, self._load_objective()
+            )
+            trial = self._trial
+            # Plain types only: the study file is JSON.
+            for key, value in values.items():
+                trial.set_user_attr(key, float(value))
+            trial.set_user_attr("status", str(result.status))
+            trial.set_user_attr("progress", float(outcome["progress"]))
+            trial.set_user_attr("feasible", bool(score.feasible))
+            trial.set_user_attr(
+                "violations", [str(v) for v in score.violations]
+            )
+            self.study.tell(trial, float(score.total))
+            self._trial = None
+        except Exception as error:  # noqa: BLE001 - shown in the window
+            carb.log_error(f"[MPC tuning] couldn't score a trial: {error}")
+            self._fail_trial()
+            self._finish(f"Stopped: couldn't score the trial ({error}).")
+            return
         self._done += 1
         carb.log_info(
             f"[MPC tuning] trial {trial.number}: score {score.total:.4g} "

@@ -69,7 +69,9 @@ internet access.
   timeout, each scored by the Objective (lower is better). Searched values
   go on top of the window's overrides. Samplers: TPE (default), GP (needs
   torch and scipy, otherwise falls back to TPE), CMA-ES, Random. Each study
-  is a SQLite file in `tuning_studies/` (gitignored); starting a study with
+  is an Optuna journal file, `tuning_studies/<name>.log` (gitignored; not
+  SQLite, which clashes with the old SQLAlchemy Isaac Sim bundles); starting
+  a study with
   an existing name continues it. A new study's first trial is the built
   values, as a reference. Stop cancels the running trial without scoring
   it; a trial stopped from outside (keyboard, timeline, reload) also stops

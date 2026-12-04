@@ -4,9 +4,13 @@ version = "0.1.0"
 # Isaac Sim 6.1's bundled interpreter is CPython 3.12
 requires-python = "==3.12.*"
 dependencies = [
+    # cmaes and optuna: the MPC tuning suite. Isaac Sim's app installs its own
+    # copies from plugin/tuning/config/extension.toml, keep the versions matched
+    "cmaes==0.11.1",
     # Isaac Lab's root project: pulls in its packages and pinned third-party deps.
     # No [isaacsim] extra on purpose, Isaac Sim comes from the standalone install (see setup.md)
     "isaaclab-dev",
+    "optuna==4.2.1",
 ]
 
 [tool.uv]
