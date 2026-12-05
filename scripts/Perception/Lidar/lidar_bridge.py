@@ -60,6 +60,50 @@ _int_p = ctypes.POINTER(ctypes.c_int)
 _u32_p = ctypes.POINTER(ctypes.c_uint32)
 _u8_p = ctypes.POINTER(ctypes.c_uint8)
 _vp = ctypes.c_void_p
+_i32 = ctypes.c_int32
+
+HEADING_CHECKS = ("UNIQUE", "AMBIGUOUS", "WRONG")
+
+
+class FrameInfo(ctypes.Structure):
+    """BridgeFrame in native/tools/lidar_bridge.cpp (keep in sync): robot-core's
+    FrameDiagnostics for the last step."""
+
+    _fields_ = [
+        ("outcome", _i32),
+        ("single_sensor", _i32),
+        ("t_ref_us", _i64),
+        ("cloud_points", _i64),
+        ("dropped_points", _i64),
+        ("merge_points", _i64),
+        ("icp_points", _i64),
+        ("tracking", _i32),
+        ("has_guess", _i32),
+        ("guess", _d * 3),
+        ("warmup_frames_left", _i32),
+        ("warming_up", _i32),
+        ("sigma_in", _d),
+        ("tau_in", _d),
+        ("wide_retry", _i32),
+        ("wide_retry_kept", _i32),
+        ("has_result", _i32),
+        ("correspondences", _i32),
+        ("result_pose", _d * 3),
+        ("static_correspondences", _i32),
+        ("iterations", _i32),
+        ("inlier_ratio", _d),
+        ("mean_residual", _d),
+        ("converged", _i32),
+        ("degenerate", _i32),
+        ("hessian", _d * 9),
+        ("static_share", _d),
+        ("fit_score", _d),
+        ("icp_us", _i64),
+        ("heading_checked", _i32),
+        ("heading", _i32),
+        ("heading_check_us", _i64),
+        ("total_us", _i64),
+    ]
 
 
 def _load_library():
@@ -90,6 +134,12 @@ def _load_library():
             [_vp, _i64_p, _d_p, _d_p, _d_p, _d_p, _u32_p], ctypes.c_int,
         ),
         "lidar_bridge_main_pose": ([_vp, _d_p, _d_p, _d_p], None),
+        "lidar_bridge_guess": ([_vp, _i64_p, _d_p, _d_p, _d_p], ctypes.c_int),
+        "lidar_bridge_odom": ([_vp, _i64_p, _d_p, _d_p, _d_p], ctypes.c_int),
+        "lidar_bridge_local_map": ([_vp, _i64_p, _i64_p], None),
+        "lidar_bridge_last_frame": (
+            [_vp, ctypes.POINTER(FrameInfo), ctypes.c_int], ctypes.c_int,
+        ),
         "lidar_bridge_set_publishing": ([_vp, ctypes.c_int], None),
         "lidar_bridge_stats": (
             [_vp, _u32_p, ctypes.c_int, _int_p, _i64_p, _i64_p, _i64_p,
@@ -207,6 +257,90 @@ class LidarBridge:
             self.handle, ctypes.byref(x), ctypes.byref(y), ctypes.byref(th)
         )
         return x.value, y.value, th.value
+
+    def guess(self):
+        """The main_ekf_ pose behind the last step's initial guess:
+        (t_us, x, y, theta, source), source "main_at_ref" (main_ekf_ at the
+        cloud's time) or "main_latest" (fallback), or None if the step read
+        none (no cloud, or it tracked a re-localized pose)."""
+        t, x, y, th = _i64(), _d(), _d(), _d()
+        source = self.lib.lidar_bridge_guess(
+            self.handle, ctypes.byref(t), ctypes.byref(x), ctypes.byref(y),
+            ctypes.byref(th),
+        )
+        if source == 0:
+            return None
+        return (t.value, x.value, y.value, th.value,
+                "main_at_ref" if source == 1 else "main_latest")
+
+    def odom(self):
+        """The newest odom_ekf_ pose (t_us, x, y, theta), or None."""
+        t, x, y, th = _i64(), _d(), _d(), _d()
+        if self.lib.lidar_bridge_odom(
+            self.handle, ctypes.byref(t), ctypes.byref(x), ctypes.byref(y),
+            ctypes.byref(th),
+        ) != 0:
+            return None
+        return t.value, x.value, y.value, th.value
+
+    def local_map(self):
+        """The dynamic local map's size: (voxels, points)."""
+        voxels, points = _i64(), _i64()
+        self.lib.lidar_bridge_local_map(
+            self.handle, ctypes.byref(voxels), ctypes.byref(points)
+        )
+        return voxels.value, points.value
+
+    def last_frame(self):
+        """robot-core's FrameDiagnostics for the last step, as a dict (see
+        lidarPipeline.hpp). ICP and guess fields are None if the frame
+        stopped before them."""
+        info = FrameInfo()
+        if self.lib.lidar_bridge_last_frame(
+            self.handle, ctypes.byref(info), ctypes.sizeof(FrameInfo)
+        ) != 0:
+            raise RuntimeError(
+                "lidar_bridge: FrameInfo doesn't match the DLL's BridgeFrame"
+            )
+        frame = {
+            "outcome": OUTCOMES[info.outcome],
+            "t_ref_us": info.t_ref_us,
+            "cloud_points": info.cloud_points,
+            "dropped_points": info.dropped_points,
+            "single_sensor": bool(info.single_sensor),
+            "merge_points": info.merge_points,
+            "icp_points": info.icp_points,
+            "tracking": bool(info.tracking),
+            "guess": tuple(info.guess) if info.has_guess else None,
+            "warmup_frames_left": info.warmup_frames_left,
+            "sigma_in": info.sigma_in,
+            "tau_in": info.tau_in,
+            "warming_up": bool(info.warming_up),
+            "wide_retry": bool(info.wide_retry),
+            "wide_retry_kept": bool(info.wide_retry_kept),
+            "result": None,
+            "static_share": info.static_share,
+            "fit_score": info.fit_score,
+            "icp_us": info.icp_us,
+            "heading_check": (HEADING_CHECKS[info.heading]
+                              if info.heading_checked else None),
+            "heading_check_us": info.heading_check_us,
+            "total_us": info.total_us,
+        }
+        if info.has_result:
+            frame["result"] = {
+                "pose": tuple(info.result_pose),
+                "correspondences": info.correspondences,
+                "static_correspondences": info.static_correspondences,
+                "inlier_ratio": info.inlier_ratio,
+                "mean_residual": info.mean_residual,
+                "iterations": info.iterations,
+                "converged": bool(info.converged),
+                "degenerate": bool(info.degenerate),
+                "hessian": [list(info.hessian[3 * r:3 * r + 3])
+                            for r in range(3)],
+            }
+        return frame
 
     def set_publishing(self, enabled):
         self.lib.lidar_bridge_set_publishing(self.handle, int(bool(enabled)))

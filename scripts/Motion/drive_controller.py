@@ -740,9 +740,14 @@ class DriveController:
         draw it if config.SHOW_LIDAR. The first robot's true pose (position,
         orientation quaternion) and the sweeps go to the localization.
         """
-        finished = self.lidar.update()
+        rotation = quaternion_to_matrix(orientation)
+        yaw = math.atan2(rotation[1][0], rotation[0][0])
+        world_pose = (float(position[0]), float(position[1]), yaw)
+        # the pose lets SimLidars stamp each point with the step whose
+        # geometry the raycast actually saw (1-2+ steps before the reading's)
+        finished = self.lidar.update(world_pose)
         if self.localizer is not None:
-            self.update_localizer(position, orientation, finished)
+            self.update_localizer(world_pose, float(position[2]), finished)
         for scan, world_points in finished:
             sensor_id = scan.sensor_id
             self.lidar_scans[sensor_id] = scan
@@ -755,42 +760,47 @@ class DriveController:
                 )
             self.print_lidar_status(scan.t_end_us / 1e6)
 
-    def update_localizer(self, position, orientation, finished):
-        """Queue this step's pose and sweeps for robot-core's localization,
-        and draw the last pose it published."""
+    def update_localizer(self, world_pose, z, finished):
+        """Queue this step's pose (x m, y m, yaw rad) and sweeps for
+        robot-core's localization, and draw the last pose it published and
+        main_ekf_'s pose at height z (m)."""
         t = self.lidar.time
         if t is None:
             return
-        rotation = quaternion_to_matrix(orientation)
-        yaw = math.atan2(rotation[1][0], rotation[0][0])
-        world_pose = (float(position[0]), float(position[1]), yaw)
         if self.localizer_reset_pending:
             self.localizer_reset_pending = False
             self.localizer.reset(t, world_pose)
         self.localizer.update(t, world_pose, [scan for scan, _ in finished])
-        if not finished or not config.SHOW_LIDAR_POSE:
+        if not finished:
             return
-        measurement = self.localizer.snapshot()["measurement"]
-        if measurement == self.lidar_pose_drawn:
-            return
-        self.lidar_pose_drawn = measurement
-        if measurement is None:
-            self.clear_markers("lidar_pose")
-            return
-        # a dot at the pose and a line along its heading
-        x, y, _ = field_frame.world_from_field(*measurement)
-        length = config.LIDAR_POSE_LINE_LENGTH
-        ahead = (measurement[0] + length * math.sin(measurement[2]),
-                 measurement[1] + length * math.cos(measurement[2]),
-                 measurement[2])
-        ax, ay, _ = field_frame.world_from_field(*ahead)
-        z = float(position[2])
-        self.markers["lidar_pose"] = (
-            [(x, y, z)], [config.LIDAR_POSE_COLOR], [config.LIDAR_POSE_SIZE],
+        snapshot = self.localizer.snapshot()
+        poses = (
+            snapshot["measurement"] if config.SHOW_LIDAR_POSE else None,
+            snapshot["main"] if config.SHOW_EKF_POSE else None,
         )
-        self.set_lines(
-            "lidar_pose", [(x, y, z)], [(ax, ay, z)],
-            config.LIDAR_POSE_COLOR, config.LIDAR_POSE_LINE_WIDTH,
+        if poses == self.lidar_pose_drawn:
+            return
+        self.lidar_pose_drawn = poses
+        self.draw_pose_marker("lidar_pose", poses[0], config.LIDAR_POSE_COLOR, z)
+        self.draw_pose_marker("ekf_pose", poses[1], config.EKF_POSE_COLOR, z)
+        self.redraw_markers()
+
+    def draw_pose_marker(self, name, pose, color, z):
+        """Set marker name to a field pose (x in, y in, theta rad): a dot and
+        a line along its heading, at height z (m). None removes it. Doesn't
+        redraw."""
+        self.markers.pop(name, None)
+        self.line_markers.pop(name, None)
+        if pose is None:
+            return
+        x, y, _ = field_frame.world_from_field(*pose)
+        length = config.LIDAR_POSE_LINE_LENGTH
+        ahead = (pose[0] + length * math.sin(pose[2]),
+                 pose[1] + length * math.cos(pose[2]), pose[2])
+        ax, ay, _ = field_frame.world_from_field(*ahead)
+        self.markers[name] = ([(x, y, z)], [color], [config.LIDAR_POSE_SIZE])
+        self.line_markers[name] = (
+            [(x, y, z)], [(ax, ay, z)], [color], [config.LIDAR_POSE_LINE_WIDTH],
         )
 
     def print_lidar_status(self, now):
@@ -845,8 +855,8 @@ class DriveController:
             ms = sorted(snap["step_ms"])
             line += (f"; frame {ms[len(ms) // 2]:.0f} ms median, "
                      f"{ms[-1]:.0f} ms max")
-        if snap["backlog"] > 20:
-            line += f"; {snap['backlog']} queued (falling behind)"
+        if snap["backlog"] > 2:
+            line += f"; {snap['backlog']} sweeps queued (falling behind)"
         return line
 
     def get_debug_draw(self):

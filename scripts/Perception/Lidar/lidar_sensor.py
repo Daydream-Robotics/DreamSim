@@ -10,14 +10,19 @@ the C1's sync sample.
 Scans match robot-core's LidarDriver output (lidarDriver.hpp's Scan): range
 in inches, bearing in the sensor frame, clockwise positive, in (-pi, pi], a
 monotonic timestamp per point (us), no-return samples dropped. One difference:
-a point is stamped with the physics step that measured it, so the stamp always
-matches the pose its geometry came from. The C1 driver interpolates stamps by
-angle instead.
+a point is stamped with the physics step whose pose its geometry came from.
+The C1 driver interpolates stamps by angle instead.
+
+That step isn't always the reading's: the raycasts see the scene as of an
+earlier step (1-2 physics steps, 10-20 ms at 100 Hz, more when frames run
+slow), and reading.time doesn't say so. SimLidars.update(robot_pose) finds
+the step by matching the readings' ray origins to the robot's recent poses.
 
 SweepAssembler and the frame helpers don't need Isaac Sim, so they can be
 tested offline (test_lidar_sensor.py). SimLidars is the Isaac Sim side.
 """
 
+import collections
 import math
 import random
 from dataclasses import dataclass, field
@@ -132,17 +137,21 @@ class SweepAssembler:
         self._building = None
         self._extras = None
         self._t_start_us = 0
+        self._last_stamp_us = 0
 
     def _turns(self, t):
         """Head position at time t (s), in turns since time 0."""
         return t / self.period + self.phase
 
-    def add_step(self, t_prev, t_now, depths, max_range, extras=None):
+    def add_step(self, t_prev, t_now, depths, max_range, extras=None,
+                 t_stamp=None):
         """Measure the samples the head passed over in (t_prev, t_now] (s).
 
-        depths: per-ray depth (m) of the ring at t_now's pose, ray k at
-        sample_bearing(k); max_range or more, or not finite, is no return.
+        depths: per-ray depth (m) of the ring, ray k at sample_bearing(k);
+        max_range or more, or not finite, is no return.
         extras: optional per-ray values kept alongside each point.
+        t_stamp: time (s) of the pose depths were measured at, if not t_now;
+        the points get it as their stamp. Never earlier than the last one.
         Returns the sweeps this step finished.
         """
         n = self.samples
@@ -150,7 +159,10 @@ class SweepAssembler:
         # 0.3 / 0.1 * 500 = 1499.9999...) in that step
         first = math.floor(self._turns(t_prev) * n + 1e-6) + 1
         last = math.floor(self._turns(t_now) * n + 1e-6)
-        stamp = round(t_now * 1e6)
+        stamp = round((t_now if t_stamp is None else t_stamp) * 1e6)
+        # stamps never go backwards, even if the geometry did
+        stamp = max(stamp, self._last_stamp_us)
+        self._last_stamp_us = stamp
         scans = []
         for j in range(first, last + 1):
             revolution, k = divmod(j, n)
@@ -238,6 +250,8 @@ class SimLidars:
         self._robot_prefixes = tuple(path + "/" for path in self.robot_paths)
         seed = config.LIDAR_SEED
         self.sensors = []
+        # the robot's recent (t s, x m, y m, yaw rad) world poses, newest last
+        self._poses = collections.deque(maxlen=12)
 
         world = UsdGeom.Xformable(robot_prim).ComputeLocalToWorldTransform(
             Usd.TimeCode.Default()
@@ -328,19 +342,50 @@ class SimLidars:
 
     def reset(self):
         """Drop every sweep in progress, e.g. after the robot is moved."""
+        self._poses.clear()
         for sensor in self.sensors:
             sensor.assembler.reset()
 
-    def update(self):
+    def _geometry_time(self, mount, origin, t):
+        """Time (s) of the recent robot pose whose sensor position is
+        closest to origin (world m), i.e. the step this reading's geometry
+        came from; t if no poses were given."""
+        fwd, left = body_position(mount)
+        best_t, best = t, math.inf
+        # newest first, and an older pose has to be closer by 0.1 mm, so
+        # ties (robot still) go to the newest
+        for t_pose, x, y, yaw in reversed(self._poses):
+            if t_pose > t:
+                continue
+            c, s = math.cos(yaw), math.sin(yaw)
+            d = math.hypot(x + fwd * c - left * s - origin[0],
+                           y + fwd * s + left * c - origin[1])
+            if d < best - 1e-4:
+                best_t, best = t_pose, d
+        return best_t
+
+    def update(self, robot_pose=None):
         """Read the sensors' last physics step. Returns the sweeps finished,
         as [(scan, world points)], world points being each point's hit
         position (m) for drawing.
+
+        robot_pose: this step's (x m, y m, yaw rad) world pose of the robot.
+        With it, each point is stamped with the step its geometry came from
+        (see the module docstring); without it, with the reading's time.
         """
         import numpy as np
 
+        readings = [sensor.runtime.get_sensor_reading() for sensor in self.sensors]
+        times = [float(r.time) for r in readings if r.is_valid]
+        if robot_pose is not None and times:
+            t_pose = max(times)
+            if self._poses and t_pose < self._poses[-1][0]:
+                self._poses.clear()
+            if not self._poses or t_pose > self._poses[-1][0]:
+                self._poses.append((t_pose, *robot_pose))
+
         finished = []
-        for sensor in self.sensors:
-            reading = sensor.runtime.get_sensor_reading()
+        for sensor, reading in zip(self.sensors, readings):
             if not reading.is_valid:
                 continue
             t = float(reading.time)
@@ -355,6 +400,8 @@ class SimLidars:
             # element repeats ray 0's depth. Measure from the world origins
             # and hit positions instead; a ray with no surface normal missed.
             origins = np.array(reading.ray_origins_world).reshape(-1, 3)
+            t_geometry = self._geometry_time(sensor.mount, origins[0], t)
+            sensor.lag_steps = round((t - t_geometry) * config.PHYSICS_STEPS_PER_SECOND)
             hits = np.array(reading.hit_positions).reshape(-1, 3)
             normals = np.array(reading.hit_normals).reshape(-1, 3)
             depths = np.linalg.norm(hits - origins, axis=1)
@@ -372,7 +419,7 @@ class SimLidars:
                     hits[k] = origins[k] + direction * depths[k]
             for scan in sensor.assembler.add_step(
                 sensor.last_time, t, depths, config.LIDAR_MAX_RANGE,
-                extras=hits,
+                extras=hits, t_stamp=t_geometry,
             ):
                 world = [tuple(float(v) for v in p)
                          for p in sensor.assembler.last_extras]
@@ -396,3 +443,5 @@ class _SimSensor:
     runtime: object
     assembler: SweepAssembler
     last_time: float = None
+    # physics steps between the last reading's time and its geometry's
+    lag_steps: int = 0

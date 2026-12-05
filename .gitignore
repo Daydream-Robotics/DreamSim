@@ -438,6 +438,9 @@ build/
 # Drive controller position and path output, overwritten each run
 output_latest.txt
 
+# LiDAR / ICP / EKF log (scripts/Perception/Lidar/lidar_log.py), overwritten each run
+lidar_log_latest.jsonl
+
 # MPC constraint logs (scripts/Motion/mpc_constraints.py), overwritten each run
 mpc_constraints_latest.csv
 mpc_constraint_rows_latest.csv

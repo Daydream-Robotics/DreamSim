@@ -441,9 +441,24 @@ FIELD_ROTATION_DEG = 0.0
 # Run robot-core's LiDAR localization (lidar_bridge.dll, built by
 # scripts\build_native.bat) on the first robot's scans, on its own thread.
 LIDAR_LOCALIZATION = True
-# Debug: draw the last pose it published: a dot, and a heading line.
+# Log the LiDARs, robot-core's pipeline (ICP) and its EKF to a JSON Lines
+# file, overwritten each run (see scripts/Perception/Lidar/lidar_log.py for
+# what's in it). LIDAR_LOG_POINTS adds every return of every sweep (about
+# 20 MB a minute); LIDAR_LOG_POSE_STEPS adds the true and EKF pose at every
+# physics step. Robot-core's counters are logged every LIDAR_LOG_STATS_FRAMES
+# frames.
+LIDAR_LOG = True
+LIDAR_LOG_FILE = REPO_ROOT / "lidar_log_latest.jsonl"
+LIDAR_LOG_POINTS = False
+LIDAR_LOG_POSE_STEPS = False
+LIDAR_LOG_STATS_FRAMES = 50
+# Debug: draw the last pose it published (ICP's, green) and main_ekf_'s pose
+# (the mock EKF with the ICP poses fused in, yellow), each a dot and a heading
+# line.
 SHOW_LIDAR_POSE = True
 LIDAR_POSE_COLOR = (0.2, 1.0, 0.3, 1.0)  # RGBA, green
+SHOW_EKF_POSE = True
+EKF_POSE_COLOR = (1.0, 1.0, 0.0, 1.0)  # RGBA, yellow
 LIDAR_POSE_SIZE = 14  # dot, pixels
 LIDAR_POSE_LINE_LENGTH = 8.0  # heading line, in
 LIDAR_POSE_LINE_WIDTH = 4  # pixels
