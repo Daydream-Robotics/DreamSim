@@ -66,11 +66,17 @@ def find_motion_dir():
     )
 
 
-_motion_dir = str(find_motion_dir())
-if _motion_dir not in sys.path:
-    sys.path.insert(0, _motion_dir)
+_motion_dir = find_motion_dir()
+# scripts/Motion, scripts/Perception (field_frame) and scripts/Perception/Lidar
+for _folder in (
+    _motion_dir,
+    _motion_dir.parent / "Perception",
+    _motion_dir.parent / "Perception" / "Lidar",
+):
+    if str(_folder) not in sys.path:
+        sys.path.insert(0, str(_folder))
 # Isaac Sim's Python caches each folder's file list, so a module added to
-# scripts/Motion while it runs wouldn't be found without this.
+# scripts/ while it runs wouldn't be found without this.
 importlib.invalidate_caches()
 
 import autonomous  # noqa: E402
@@ -78,6 +84,10 @@ import autonomous  # noqa: E402
 import controller_registry  # noqa: E402
 import drivetrain_config as config  # noqa: E402
 import drivetrain_model as model  # noqa: E402
+import field_frame  # noqa: E402
+import lidar_bridge  # noqa: E402
+import lidar_localizer  # noqa: E402
+import lidar_sensor  # noqa: E402
 import mpc_bridge  # noqa: E402
 import mpc_constraints  # noqa: E402
 import path_display  # noqa: E402
@@ -93,6 +103,10 @@ mpc_constraints = importlib.reload(mpc_constraints)
 tunable_constants = importlib.reload(tunable_constants)
 trial_metrics = importlib.reload(trial_metrics)
 model = importlib.reload(model)
+field_frame = importlib.reload(field_frame)
+lidar_bridge = importlib.reload(lidar_bridge)
+lidar_sensor = importlib.reload(lidar_sensor)
+lidar_localizer = importlib.reload(lidar_localizer)
 autonomous = importlib.reload(autonomous)
 path_display = importlib.reload(path_display)
 
@@ -238,6 +252,25 @@ class DriveController:
         # Isaac Sim's debug draw interface: None until first used, False if
         # it couldn't be loaded.
         self.debug_draw = None
+        # Debug draw markers by name: (positions, colors, sizes). Debug draw
+        # can only clear every point at once, so all of them are redrawn
+        # whenever one set changes.
+        self.markers = {}
+        # Line sets by name, the same way: (starts, ends, colors, widths).
+        self.line_markers = {}
+        # Simulated LiDARs on the first robot (lidar_sensor.SimLidars), the
+        # last full sweep from each sensor by id, and sweep counts since the
+        # last LiDAR status line.
+        self.lidar = None
+        self.lidar_scans = {}
+        self.lidar_counts = {}
+        self.lidar_status_time = None
+        # robot-core's LiDAR localization on the first robot
+        # (lidar_localizer.LidarLocalizer), and whether the robot was just
+        # moved so the EKF must be reset to it.
+        self.localizer = None
+        self.localizer_reset_pending = False
+        self.lidar_pose_drawn = None
 
         self.timeline = omni.timeline.get_timeline_interface()
 
@@ -248,6 +281,33 @@ class DriveController:
             setup_rigid_body(prim)
         setup_robot_material(omni.usd.get_context().get_stage(), self.prims)
         self.robots = RigidPrim([str(prim.GetPath()) for prim in self.prims])
+
+        if config.LIDAR_ENABLED:
+            # A LiDAR problem shouldn't stop the robot from driving.
+            try:
+                # every robot is see-through to the LiDARs
+                self.lidar = lidar_sensor.SimLidars(
+                    self.prims[0],
+                    robot_paths=[prim.GetPath() for prim in self.prims],
+                )
+                print(
+                    f"LiDAR: {len(self.lidar.sensors)} sensors on "
+                    f"{self.prims[0].GetPath()}"
+                )
+            except Exception as error:
+                carb.log_error(f"LiDAR not loaded: {error}")
+                self.lidar = None
+        if self.lidar is not None and config.LIDAR_LOCALIZATION:
+            try:
+                self.localizer = lidar_localizer.LidarLocalizer()
+                print(
+                    "LiDAR localization: robot-core's pipeline, static map "
+                    f"slice at {config.LIDAR_MOUNTS[0]['height_in']:g} in "
+                    f"({self.localizer.map_points} points)"
+                )
+            except Exception as error:
+                carb.log_error(f"LiDAR localization not loaded: {error}")
+                self.localizer = None
 
         self.physics_callback = SimulationManager.register_callback(
             self.on_physics_step, event=SimulationEvent.PHYSICS_PRE_STEP
@@ -343,6 +403,9 @@ class DriveController:
         if not self.rate_checked:
             self.rate_checked = True
             self.check_physics_rate(dt)
+
+        if self.lidar is not None:
+            self.update_lidar(positions[0], orientations[0])
 
         # The robot is moved to the path start here, between physics steps,
         # and the MPC takes over from the next step.
@@ -563,6 +626,11 @@ class DriveController:
         )
         self.keys.clear()
         self.set_voltages(0.0, 0.0, brake=True)
+        # sweeps in progress straddle the jump to the start pose
+        if self.lidar is not None:
+            self.lidar.reset()
+        # the EKF jumps to the new pose on the next step, once it's read back
+        self.localizer_reset_pending = True
 
         self.output(
             f"Autonomous: {self.autonomous.bridge.path_count} paths from "
@@ -598,25 +666,198 @@ class DriveController:
         if self.autonomous.done and v_left == 0.0 and v_right == 0.0:
             run, self.autonomous = self.autonomous, None
             run.close()
-            self.clear_debug_points()
+            self.clear_markers("closest")
             self.end_trial(run)
 
     def draw_closest_point(self):
         """Mark the path point the follower has matched the robot to."""
-        draw = self.get_debug_draw()
         point = self.autonomous.bridge.closest_point()
-        if draw is None or point is None:
+        if point is None:
             return
         position = (
             point[0] * config.INCH,
             point[1] * config.INCH,
             config.PATH_DISPLAY_HEIGHT + 0.01,
         )
-        draw.clear_points()
-        draw.draw_points(
-            [position], [config.CLOSEST_POINT_COLOR],
-            [config.CLOSEST_POINT_SIZE],
+        self.set_markers(
+            "closest", [position], config.CLOSEST_POINT_COLOR,
+            config.CLOSEST_POINT_SIZE,
         )
+
+    def set_markers(self, name, positions, color, size):
+        """Draw positions (m) as the marker set name, replacing its last
+        positions; the other sets stay.
+        """
+        self.markers[name] = (
+            list(positions), [color] * len(positions), [size] * len(positions)
+        )
+        self.redraw_markers()
+
+    def set_lines(self, name, starts, ends, color, width):
+        """Draw lines from starts to ends (m) as the line set name,
+        replacing its last lines; the other sets stay.
+        """
+        self.line_markers[name] = (
+            list(starts), list(ends), [color] * len(starts),
+            [width] * len(starts),
+        )
+        self.redraw_markers()
+
+    def clear_markers(self, name):
+        had_points = self.markers.pop(name, None) is not None
+        had_lines = self.line_markers.pop(name, None) is not None
+        if had_points or had_lines:
+            self.redraw_markers()
+
+    def redraw_markers(self):
+        draw = self.get_debug_draw()
+        if draw is None:
+            return
+        draw.clear_points()
+        draw.clear_lines()
+        starts, ends, line_colors, widths = [], [], [], []
+        for line_starts, line_ends, colors, line_widths in (
+            self.line_markers.values()
+        ):
+            starts += line_starts
+            ends += line_ends
+            line_colors += colors
+            widths += line_widths
+        if starts:
+            draw.draw_lines(starts, ends, line_colors, widths)
+        positions, colors, sizes = [], [], []
+        for marker_positions, marker_colors, marker_sizes in (
+            self.markers.values()
+        ):
+            positions += marker_positions
+            colors += marker_colors
+            sizes += marker_sizes
+        if positions:
+            draw.draw_points(positions, colors, sizes)
+
+    def update_lidar(self, position, orientation):
+        """Read the LiDARs' last physics step, keep each finished sweep, and
+        draw it if config.SHOW_LIDAR. The first robot's true pose (position,
+        orientation quaternion) and the sweeps go to the localization.
+        """
+        rotation = quaternion_to_matrix(orientation)
+        yaw = math.atan2(rotation[1][0], rotation[0][0])
+        world_pose = (float(position[0]), float(position[1]), yaw)
+        # the pose lets SimLidars stamp each point with the step whose
+        # geometry the raycast actually saw (1-2+ steps before the reading's)
+        finished = self.lidar.update(world_pose)
+        if self.localizer is not None:
+            self.update_localizer(world_pose, float(position[2]), finished)
+        for scan, world_points in finished:
+            sensor_id = scan.sensor_id
+            self.lidar_scans[sensor_id] = scan
+            self.lidar_counts[sensor_id] = self.lidar_counts.get(sensor_id, 0) + 1
+            if config.SHOW_LIDAR:
+                colors = config.LIDAR_POINT_COLORS
+                self.set_markers(
+                    f"lidar{sensor_id}", world_points,
+                    colors[sensor_id % len(colors)], config.LIDAR_POINT_SIZE,
+                )
+            self.print_lidar_status(scan.t_end_us / 1e6)
+
+    def update_localizer(self, world_pose, z, finished):
+        """Queue this step's pose (x m, y m, yaw rad) and sweeps for
+        robot-core's localization, and draw the last pose it published and
+        main_ekf_'s pose at height z (m)."""
+        t = self.lidar.time
+        if t is None:
+            return
+        if self.localizer_reset_pending:
+            self.localizer_reset_pending = False
+            self.localizer.reset(t, world_pose)
+        self.localizer.update(t, world_pose, [scan for scan, _ in finished])
+        if not finished:
+            return
+        snapshot = self.localizer.snapshot()
+        poses = (
+            snapshot["measurement"] if config.SHOW_LIDAR_POSE else None,
+            snapshot["main"] if config.SHOW_EKF_POSE else None,
+        )
+        if poses == self.lidar_pose_drawn:
+            return
+        self.lidar_pose_drawn = poses
+        self.draw_pose_marker("lidar_pose", poses[0], config.LIDAR_POSE_COLOR, z)
+        self.draw_pose_marker("ekf_pose", poses[1], config.EKF_POSE_COLOR, z)
+        self.redraw_markers()
+
+    def draw_pose_marker(self, name, pose, color, z):
+        """Set marker name to a field pose (x in, y in, theta rad): a dot and
+        a line along its heading, at height z (m). None removes it. Doesn't
+        redraw."""
+        self.markers.pop(name, None)
+        self.line_markers.pop(name, None)
+        if pose is None:
+            return
+        x, y, _ = field_frame.world_from_field(*pose)
+        length = config.LIDAR_POSE_LINE_LENGTH
+        ahead = (pose[0] + length * math.sin(pose[2]),
+                 pose[1] + length * math.cos(pose[2]), pose[2])
+        ax, ay, _ = field_frame.world_from_field(*ahead)
+        self.markers[name] = ([(x, y, z)], [color], [config.LIDAR_POSE_SIZE])
+        self.line_markers[name] = (
+            [(x, y, z)], [(ax, ay, z)], [color], [config.LIDAR_POSE_LINE_WIDTH],
+        )
+
+    def print_lidar_status(self, now):
+        """Every config.LIDAR_STATUS_INTERVAL s of sim time, print each
+        sensor's sweep rate and the size of its last sweep.
+        """
+        if self.lidar_status_time is None:
+            self.lidar_status_time = now
+            return
+        elapsed = now - self.lidar_status_time
+        if elapsed < config.LIDAR_STATUS_INTERVAL:
+            return
+        parts = []
+        for sensor_id in sorted(self.lidar_scans):
+            scan = self.lidar_scans[sensor_id]
+            rate = self.lidar_counts.get(sensor_id, 0) / elapsed
+            ranges = [p.range_in for p in scan.points]
+            parts.append(
+                f"sensor {sensor_id} {rate:.1f} Hz, {len(scan.points)} points"
+                f" ({min(ranges):.0f}-{max(ranges):.0f} in)"
+            )
+        print("LiDAR: " + "; ".join(parts))
+        if self.localizer is not None:
+            print(self.localization_status())
+        self.lidar_counts = {}
+        self.lidar_status_time = now
+
+    def localization_status(self):
+        """One line on robot-core's localization since the last one: frame
+        outcomes, published pose error against the truth, frame times."""
+        snap = self.localizer.snapshot(clear=True)
+        frames = sum(v for k, v in snap["outcomes"].items() if k != "NO_CLOUD")
+        line = (
+            f"LiDAR localization: {snap['outcomes']['PUBLISHED']}/{frames} "
+            "frames published"
+        )
+        rejected = {k: v for k, v in snap["outcomes"].items()
+                    if k not in ("PUBLISHED", "NO_CLOUD")}
+        if rejected:
+            line += " (" + ", ".join(
+                f"{k} {v}" for k, v in sorted(rejected.items())) + ")"
+        if snap["errors"]:
+            position = [e[0] for e in snap["errors"]]
+            heading = [e[1] for e in snap["errors"]]
+            line += (
+                f"; error vs truth {sum(position) / len(position):.2f} in "
+                f"(max {max(position):.2f}), "
+                f"{sum(heading) / len(heading):.2f} deg "
+                f"(max {max(heading):.2f})"
+            )
+        if snap["step_ms"]:
+            ms = sorted(snap["step_ms"])
+            line += (f"; frame {ms[len(ms) // 2]:.0f} ms median, "
+                     f"{ms[-1]:.0f} ms max")
+        if snap["backlog"] > 2:
+            line += f"; {snap['backlog']} sweeps queued (falling behind)"
+        return line
 
     def get_debug_draw(self):
         """Isaac Sim's debug draw interface, or None if it isn't available.
@@ -635,9 +876,13 @@ class DriveController:
         return self.debug_draw or None
 
     def clear_debug_points(self):
+        self.markers.clear()
+        self.line_markers.clear()
+        self.lidar_pose_drawn = None
         draw = self.debug_draw or None
         if draw is not None:
             draw.clear_points()
+            draw.clear_lines()
 
     def cancel_autonomous(self, reason=None, status="cancelled"):
         """Stop autonomous, if running, and brake. A trial in progress
@@ -647,7 +892,7 @@ class DriveController:
             return
         run, self.autonomous = self.autonomous, None
         run.close()
-        self.clear_debug_points()
+        self.clear_markers("closest")
         self.set_voltages(0.0, 0.0, brake=True)
         if reason:
             self.output(f"Autonomous stopped: {reason}.")
@@ -765,6 +1010,12 @@ class DriveController:
         self.cancel_autonomous("the controller was reloaded")
         self.clear_debug_points()
         self.clear_input()
+        if self.localizer is not None:
+            self.localizer.close()
+            self.localizer = None
+        if self.lidar is not None:
+            self.lidar.close()
+            self.lidar = None
 
         if self.physics_callback is not None:
             SimulationManager.deregister_callback(self.physics_callback)

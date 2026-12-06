@@ -238,6 +238,24 @@ class Autonomous:
         if self.constraint_log is not None:
             self.log(self.constraint_log.tally.summary())
 
+    def _finish_path(self, result):
+        """Mark result's path finished, then start the next path or end the
+        run. Returns True if another path started.
+        """
+        result.finished = True
+        self._end_metrics(result, progress=1.0)
+        self._log_result(result)
+        # Like robot-core, the drive keeps its last command into the next
+        # path, and stops only after the last one.
+        if result.index + 1 < self.bridge.path_count:
+            self._start_path(result.index + 1)
+            return True
+        self._stop_drive()
+        self.done = True
+        self.outcome = FINISHED
+        self.log("Autonomous complete.")
+        return False
+
     def _stop_drive(self):
         """Brake to 0 V (PathFollower::stop), so the next path resets."""
         self.bridge.stop()
@@ -261,18 +279,8 @@ class Autonomous:
             self._last_heading_error, progress = self._heading_error(heading)
 
             if status == mpc_bridge.FINISHED:
-                result.finished = True
-                self._end_metrics(result, progress=1.0)
-                self._log_result(result)
-                # Like robot-core, the drive keeps its last command into the
-                # next path, and stops only after the last one.
-                if result.index + 1 < self.bridge.path_count:
-                    self._start_path(result.index + 1)
+                if self._finish_path(result):
                     continue
-                self._stop_drive()
-                self.done = True
-                self.outcome = FINISHED
-                self.log("Autonomous complete.")
                 return
 
             if status == mpc_bridge.ERROR:

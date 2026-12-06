@@ -370,6 +370,111 @@ SHOW_CLOSEST_POINT = True
 CLOSEST_POINT_COLOR = (0.1, 0.5, 1.0, 1.0)  # RGBA, blue
 CLOSEST_POINT_SIZE = 15  # pixels
 
+# Simulated LiDAR (lidar_sensor.py): robot-core's Slamtec RPLIDAR C1s, as
+# PhysX raycasts on the first robot. Mounts and sweep period come from
+# robot-core's constants.h (LIDAR_<i>_X_IN, _Y_IN, _PSI_RAD, _HEIGHT_IN,
+# LIDAR_SWEEP_US); the rest is sim-only.
+LIDAR_ENABLED = True
+LIDAR_NUM_SENSORS = int(_robot["LIDAR_NUM_SENSORS"])
+LIDAR_SWEEP_PERIOD = _robot["LIDAR_SWEEP_US"] / 1e6  # s, 10 Hz on the C1
+# Sim-only mount positions, in place of robot-core's placeholder
+# LIDAR_<i>_X_IN / _Y_IN: sensor 0 on the front-right corner and sensor 1 on
+# the back-left corner of robot-core's footprint (LIDAR_FOOTPRINT_*), both
+# facing forward. blocked_deg is the quarter of each sweep that looks across
+# the robot (sensor frame, deg, clockwise from start to end); those samples
+# return nothing, like robot-core's blockedBearings mask. None of these keys
+# uses robot-core's values instead.
+LIDAR_CORNER_MOUNTS = (
+    {
+        "x_in": _robot["LIDAR_FOOTPRINT_RIGHT_IN"],
+        "y_in": _robot["LIDAR_FOOTPRINT_FRONT_IN"],
+        "blocked_deg": ((-180.0, -90.0),),  # behind and to the left
+    },
+    {
+        "x_in": -_robot["LIDAR_FOOTPRINT_LEFT_IN"],
+        "y_in": -_robot["LIDAR_FOOTPRINT_REAR_IN"],
+        "blocked_deg": ((0.0, 90.0),),  # ahead and to the right
+    },
+)
+# robot-core robot frame: x sideways (+ right at heading 0), y forward, yaw
+# clockwise-positive; height is the scan plane above the floor. blocked:
+# (start, end) bearings in rad.
+LIDAR_MOUNTS = tuple(
+    {
+        "sensor_id": i,
+        "x_in": LIDAR_CORNER_MOUNTS[i].get("x_in", _robot[f"LIDAR_{i}_X_IN"]),
+        "y_in": LIDAR_CORNER_MOUNTS[i].get("y_in", _robot[f"LIDAR_{i}_Y_IN"]),
+        "psi_rad": _robot[f"LIDAR_{i}_PSI_RAD"],
+        # scan plane height; robot-core's static map is loaded as the slice at it
+        "height_in": _robot[f"LIDAR_{i}_HEIGHT_IN"],
+        "blocked": tuple(
+            (math.radians(start), math.radians(end))
+            for start, end in LIDAR_CORNER_MOUNTS[i].get("blocked_deg", ())
+        ),
+    }
+    for i in range(LIDAR_NUM_SENSORS)
+)
+# C1: 5 kHz sample rate at 10 Hz, so 500 samples (0.72 deg) per sweep.
+LIDAR_SAMPLES_PER_SWEEP = 500
+# C1 range limits (m). robot-core applies its own LIDAR_R_MIN_IN / R_MAX.
+LIDAR_MIN_RANGE = 0.05
+LIDAR_MAX_RANGE = 12.0
+# Gaussian range noise (in, std dev); the C1 datasheet gives about +/-30 mm.
+LIDAR_RANGE_NOISE = 0.5
+# Fraction of samples that return nothing, like a dark or glancing surface.
+LIDAR_DROPOUT = 0.0
+# Where each sensor's head starts its turn, as a fraction of a sweep, so the
+# two sensors aren't in lockstep.
+LIDAR_PHASES = (0.0, 0.37)
+# Quality reported for every return (the SDK's 0-255 strength; 0 is dropped).
+LIDAR_QUALITY = 47
+# Noise seed, so runs repeat. None draws a new seed each run.
+LIDAR_SEED = 0
+
+# The field scene's rotation from robot-core's field frame (deg, anticlockwise
+# seen from above). The scene's red driver station is at +x, while robot-core
+# (and its static map) puts it at -x, so the scene is really turned 180 deg.
+# The field is 180-deg symmetric, so this stays 0 to match the MPC's straight
+# world-to-field mapping; set 180 (and switch the MPC over) when alliance
+# colours matter. field_frame.py converts between the two.
+FIELD_ROTATION_DEG = 0.0
+# Run robot-core's LiDAR localization (lidar_bridge.dll, built by
+# scripts\build_native.bat) on the first robot's scans, on its own thread.
+LIDAR_LOCALIZATION = True
+# Log the LiDARs, robot-core's pipeline (ICP) and its EKF to a JSON Lines
+# file, overwritten each run (see scripts/Perception/Lidar/lidar_log.py for
+# what's in it). LIDAR_LOG_POINTS adds every return of every sweep (about
+# 20 MB a minute); LIDAR_LOG_POSE_STEPS adds the true and EKF pose at every
+# physics step. Robot-core's counters are logged every LIDAR_LOG_STATS_FRAMES
+# frames.
+LIDAR_LOG = True
+LIDAR_LOG_FILE = REPO_ROOT / "lidar_log_latest.jsonl"
+LIDAR_LOG_POINTS = False
+LIDAR_LOG_POSE_STEPS = False
+LIDAR_LOG_STATS_FRAMES = 50
+# Debug: draw the last pose it published (ICP's, green) and main_ekf_'s pose
+# (the mock EKF with the ICP poses fused in, yellow), each a dot and a heading
+# line.
+SHOW_LIDAR_POSE = True
+LIDAR_POSE_COLOR = (0.2, 1.0, 0.3, 1.0)  # RGBA, green
+SHOW_EKF_POSE = True
+EKF_POSE_COLOR = (1.0, 1.0, 0.0, 1.0)  # RGBA, yellow
+LIDAR_POSE_SIZE = 14  # dot, pixels
+LIDAR_POSE_LINE_LENGTH = 8.0  # heading line, in
+LIDAR_POSE_LINE_WIDTH = 4  # pixels
+# Gaussian noise on the true pose given to robot-core's LiDAR pipeline in
+# place of the EKF's (std dev; in and deg).
+LIDAR_POSE_NOISE_XY = 0.1
+LIDAR_POSE_NOISE_HEADING = 0.2
+
+# Debug: draw each sensor's last full sweep on the field.
+SHOW_LIDAR = True
+LIDAR_POINT_COLORS = ((1.0, 0.2, 0.2, 1.0), (1.0, 0.8, 0.1, 1.0))  # RGBA
+LIDAR_POINT_SIZE = 5  # pixels
+# Seconds of sim time between LiDAR status lines in the Console (sweep rate
+# and points per sweep per sensor).
+LIDAR_STATUS_INTERVAL = 5.0
+
 # Robot position and path output (status lines, autonomous placement and
 # per-path results). Overwritten each time the controller loads;
 # gitignored.
